@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -17,6 +18,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Size
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.fluxalas.mobilecamtoobs.MainActivity
@@ -26,8 +28,11 @@ import com.fluxalas.mobilecamtoobs.camera.CameraController
 import com.fluxalas.mobilecamtoobs.protocol.StreamProtocol
 
 /**
- * Foreground service keeping camera, encoder, TCP server, LAN beacon, wake lock,
- * and Wi-Fi lock alive for uninterrupted 90+ minute sessions.
+ * Power-optimized ForegroundService:
+ * - Client-gated encoding & audio (idle server burns ~0 encoder/camera power)
+ * - USB-aware Wi-Fi low-latency lock (skipped over ADB loopback 127.0.0.1)
+ * - Pauses UDP discovery beacons while a client is connected
+ * - Event-driven BatteryManager receiver + ThermalStatusListener governor
  */
 class CameraForegroundService : Service() {
     companion object {
@@ -50,9 +55,17 @@ class CameraForegroundService : Service() {
             bitrateKbps: Int,
             batteryPct: Int,
             tempC: Double,
+            thermalTier: PowerPolicy.ThermalTier,
             lastError: String?
         )
         fun onConfigUpdated(cfg: StreamProtocol.CameraConfig)
+        fun onCameraMetricsChanged(
+            previewSize: Size,
+            streamSize: Size,
+            sensorOrientation: Int,
+            isFrontCamera: Boolean
+        )
+        fun onThermalBlackoutRequested()
     }
 
     private val binder = LocalBinder()
@@ -75,18 +88,51 @@ class CameraForegroundService : Service() {
     var listenPort: Int = StreamProtocol.DEFAULT_PORT
         private set
 
+    @Volatile
+    private var cachedBatteryPct: Int = -1
+
+    @Volatile
+    private var cachedTempC: Double = 0.0
+
+    @Volatile
+    private var androidThermalStatus: Int = 0
+
+    @Volatile
+    private var thermalTier: PowerPolicy.ThermalTier = PowerPolicy.ThermalTier.NONE
+
+    private var thermalListener: Any? = null
+    private var batteryReceiverRegistered = false
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent == null) return
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            cachedBatteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+            val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+            cachedTempC = tempTenths / 10.0
+            evaluateThermalPolicy()
+        }
+    }
+
     private var clientInfo: String = ""
     private var lastFps: Double = 0.0
     private var lastBitrateKbps: Int = 0
     private var lastError: String? = null
+    private var lastCongestionKfMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerBatteryAndThermal()
+
         cameraController = CameraController(
             context = this,
             onEncodedFrame = { type, flags, ptsUs, data ->
                 server?.sendMedia(type, flags, ptsUs, data)
+            },
+            onCameraMetricsChanged = { pSize, sSize, sensorOri, isFront ->
+                statusListener?.onCameraMetricsChanged(pSize, sSize, sensorOri, isFront)
             },
             onError = { err ->
                 lastError = err
@@ -104,17 +150,64 @@ class CameraForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        return START_STICKY
+        return if (isServerRunning) START_STICKY else START_NOT_STICKY
     }
 
-    fun getBatteryInfo(): Pair<Int, Double> {
-        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-        val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-        return pct to (tempTenths / 10.0)
+    private fun registerBatteryAndThermal() {
+        if (!batteryReceiverRegistered) {
+            val sticky = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            batteryReceiverRegistered = true
+            sticky?.let { batteryReceiver.onReceive(this, it) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                androidThermalStatus = pm.currentThermalStatus
+                val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                    androidThermalStatus = status
+                    evaluateThermalPolicy()
+                }
+                pm.addThermalStatusListener(listener)
+                thermalListener = listener
+            } catch (_: Exception) {
+            }
+        }
     }
+
+    private fun unregisterBatteryAndThermal() {
+        if (batteryReceiverRegistered) {
+            try {
+                unregisterReceiver(batteryReceiver)
+            } catch (_: Exception) {
+            }
+            batteryReceiverRegistered = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (thermalListener as? PowerManager.OnThermalStatusChangedListener)?.let { l ->
+                try {
+                    val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    pm.removeThermalStatusListener(l)
+                } catch (_: Exception) {
+                }
+            }
+            thermalListener = null
+        }
+    }
+
+    private fun evaluateThermalPolicy() {
+        val decision = PowerPolicy.computeThermalState(cachedTempC, androidThermalStatus, thermalTier)
+        val changed = decision.tier != thermalTier
+        thermalTier = decision.tier
+        if (changed) {
+            cameraController.setThermalLimits(decision.bitrateFactor, decision.maxFps)
+            if (decision.forceBlackout && server?.isClientConnected == true) {
+                statusListener?.onThermalBlackoutRequested()
+            }
+            emitStatus()
+        }
+    }
+
+    fun getBatteryInfo(): Pair<Int, Double> = cachedBatteryPct to cachedTempC
 
     fun startServer(port: Int, initialConfig: StreamProtocol.CameraConfig) {
         if (isServerRunning) return
@@ -122,7 +215,6 @@ class CameraForegroundService : Service() {
         lastError = null
         isServerRunning = true
 
-        // Promote to foreground service with only currently granted types (Android 14 safe)
         val notif = buildNotification("Waiting for OBS Studio on port $port...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
@@ -138,10 +230,8 @@ class CameraForegroundService : Service() {
             startForeground(NOTIF_ID, notif)
         }
 
-        acquireLocks()
-
-        cameraController.startCamera(initialConfig, streaming = true)
-        updateAudioState(initialConfig)
+        // Keep config ready, but DO NOT start encoder/audio until OBS actually connects
+        cameraController.updateConfig(initialConfig)
 
         discovery = LanDiscovery(port).also { it.start() }
         server = StreamServer(
@@ -149,29 +239,49 @@ class CameraForegroundService : Service() {
             getCurrentConfig = { cameraController.currentConfig },
             getCameras = { cameraController.listCameraLabels() },
             getBatteryInfo = { getBatteryInfo() },
-            onClientConnected = { remote ->
+            onClientConnected = { remote, isLoopback ->
                 clientInfo = remote
-                updateNotification("Streaming live to OBS Studio")
+                discovery?.stop() // No need to blast UDP beacons while single client is active
+                acquireStreamingLocks(isLoopback)
+                val shouldEnc = PowerPolicy.shouldEncode(isServerRunning, clientConnected = true, standby = false)
+                cameraController.setStreaming(shouldEnc)
+                updateAudioState(cameraController.currentConfig, clientConnected = true)
+                updateNotification(if (isLoopback) "Streaming via USB (OBS)" else "Streaming via Wi-Fi (OBS)")
                 cameraController.requestKeyFrame()
+                evaluateThermalPolicy()
                 emitStatus()
             },
             onClientDisconnected = {
                 clientInfo = ""
                 lastFps = 0.0
                 lastBitrateKbps = 0
-                updateNotification("Waiting for OBS Studio on port $port...")
+                audioStreamer?.stop()
+                audioStreamer = null
+                cameraController.setStreaming(false)
+                releaseLocks()
+                if (isServerRunning) {
+                    discovery?.start()
+                    updateNotification("Waiting for OBS Studio on port $port...")
+                }
                 emitStatus()
             },
             onControlCommand = { cmd ->
                 when (cmd) {
                     is StreamProtocol.ControlCommand.Configure -> {
                         cameraController.updateConfig(cmd.config)
-                        updateAudioState(cmd.config)
+                        updateAudioState(cmd.config, clientConnected = server?.isClientConnected == true)
                         statusListener?.onConfigUpdated(cmd.config)
                     }
                     is StreamProtocol.ControlCommand.Keyframe -> cameraController.requestKeyFrame()
                     is StreamProtocol.ControlCommand.Autofocus -> cameraController.triggerAutoFocus()
                     is StreamProtocol.ControlCommand.Unknown -> {}
+                }
+            },
+            onCongestionDrop = {
+                val now = System.currentTimeMillis()
+                if (now - lastCongestionKfMs >= 1000L) {
+                    lastCongestionKfMs = now
+                    cameraController.requestKeyFrame()
                 }
             },
             onStats = { fps, kbps ->
@@ -209,16 +319,16 @@ class CameraForegroundService : Service() {
     fun applyConfigFromUi(cfg: StreamProtocol.CameraConfig) {
         cameraController.updateConfig(cfg)
         if (isServerRunning) {
-            updateAudioState(cfg)
+            updateAudioState(cfg, clientConnected = server?.isClientConnected == true)
         }
     }
 
-    private fun updateAudioState(cfg: StreamProtocol.CameraConfig) {
+    private fun updateAudioState(cfg: StreamProtocol.CameraConfig, clientConnected: Boolean) {
         val hasMic = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (cfg.audio && hasMic && isServerRunning) {
+        if (cfg.audio && hasMic && isServerRunning && clientConnected) {
             if (audioStreamer == null) {
                 audioStreamer = AudioStreamer(
                     sampleRate = cfg.audioRate,
@@ -233,24 +343,27 @@ class CameraForegroundService : Service() {
         }
     }
 
-    private fun acquireLocks() {
+    private fun acquireStreamingLocks(isLoopback: Boolean) {
+        releaseLocks()
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MobileCamToOBS::StreamLock")
                 .apply { acquire(4 * 60 * 60 * 1000L) }
         } catch (_: Exception) {
         }
-        try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        if (PowerPolicy.needsWifiLowLatencyLock(clientConnected = true, isLoopback = isLoopback)) {
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "MobileCamToOBS::WifiLock")
+                    .apply { acquire() }
+            } catch (_: Exception) {
             }
-            wifiLock = wm.createWifiLock(mode, "MobileCamToOBS::WifiLock")
-                .apply { acquire() }
-        } catch (_: Exception) {
         }
     }
 
@@ -277,6 +390,7 @@ class CameraForegroundService : Service() {
             bitrateKbps = lastBitrateKbps,
             batteryPct = bat,
             tempC = temp,
+            thermalTier = thermalTier,
             lastError = lastError
         )
     }
@@ -321,6 +435,7 @@ class CameraForegroundService : Service() {
 
     override fun onDestroy() {
         stopServer()
+        unregisterBatteryAndThermal()
         cameraController.stopThread()
         super.onDestroy()
     }

@@ -48,6 +48,7 @@ Every message starts with a **20-byte Big-Endian header**, followed by `payload_
 - `0x0001` (`MCAM_FLAG_KEYFRAME`): Video packet contains an IDR / keyframe.
 - `0x0002` (`MCAM_FLAG_CODEC_CONFIG`): Video packet contains codec config data (SPS/PPS/VPS).
 - `0x0004` (`MCAM_FLAG_MIRRORED`): Video frame is already horizontally mirrored.
+- `0x0018` (`MCAM_FLAG_ROT_MASK`, shift `3`): Clockwise stream rotation applied on the OBS host (`0 = 0°`, `1 = 90°`, `2 = 180°`, `3 = 270°`), keeping the Android `Camera2 → MediaCodec` path strictly zero-copy without phone GPU shaders.
 - For `MCAM_PKT_AUDIO_PCM16`, bits `0..1` (`flags & 0x0003`) encode channel count (`1` = mono, `2` = stereo; defaults to `1` if `0`).
 
 ## Control JSON Messages

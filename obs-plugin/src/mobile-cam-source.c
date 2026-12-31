@@ -134,9 +134,14 @@ static void handle_control_json(struct mcam_source *s, const char *json)
 	}
 
 	if (s->device_model[0]) {
-		if (s->battery_pct >= 0) {
+		if (s->battery_pct >= 0 && s->temp_c > 0.0) {
 			snprintf(s->status_text, sizeof(s->status_text),
-			         "Connected: %s | %.1f fps | %d kbps | Battery %d%%",
+			         "Connected: %s | %.1f fps | %d kbps | Bat %d%% | %.1f°C",
+			         s->device_model, s->stream_fps, s->stream_bitrate_kbps,
+			         s->battery_pct, s->temp_c);
+		} else if (s->battery_pct >= 0) {
+			snprintf(s->status_text, sizeof(s->status_text),
+			         "Connected: %s | %.1f fps | %d kbps | Bat %d%%",
 			         s->device_model, s->stream_fps, s->stream_bitrate_kbps,
 			         s->battery_pct);
 		} else {
@@ -382,9 +387,13 @@ static void *mcam_worker_thread(void *arg)
 			    hdr.type == MCAM_PKT_VIDEO_HEVC ||
 			    hdr.type == MCAM_PKT_VIDEO_MJPEG) {
 				bool need_mirror = local_cfg.mirror && !(hdr.flags & MCAM_FLAG_MIRRORED);
+				int stream_rot = (int)(((hdr.flags & MCAM_FLAG_ROT_MASK) >> MCAM_FLAG_ROT_SHIFT) * 90u);
+				int total_rot = (stream_rot + local_cfg.rotation) % 360;
+				if (total_rot < 0)
+					total_rot += 360;
 				mcam_decoded_frame_t df;
 				int dec_rc = mcam_decoder_decode(dec, hdr.type, rx_buf, hdr.payload_len,
-				                                 hdr.pts_us, need_mirror, &df);
+				                                 hdr.pts_us, total_rot, need_mirror, &df);
 				if (dec_rc == 1) {
 					uint64_t ts_ns;
 					if (hdr.pts_us > 0) {
@@ -408,11 +417,15 @@ static void *mcam_worker_thread(void *arg)
 						fps_win_start_ms = fn;
 						pthread_mutex_lock(&s->lock);
 						s->stream_fps = measured;
-						if (s->device_model[0]) {
+						if (s->device_model[0] && s->temp_c > 0.0) {
 							snprintf(s->status_text, sizeof(s->status_text),
-							         "Live: %s | %ux%u @ %.1f fps%s",
+							         "Live: %s | %ux%u @ %.1f fps | Bat %d%% | %.1f°C",
 							         s->device_model, df.width, df.height, measured,
-							         s->battery_pct >= 0 ? " (charging/ready)" : "");
+							         s->battery_pct, s->temp_c);
+						} else if (s->device_model[0]) {
+							snprintf(s->status_text, sizeof(s->status_text),
+							         "Live: %s | %ux%u @ %.1f fps",
+							         s->device_model, df.width, df.height, measured);
 						} else {
 							snprintf(s->status_text, sizeof(s->status_text),
 							         "Live: %ux%u @ %.1f fps",
@@ -523,7 +536,7 @@ static void apply_settings(struct mcam_source *s, obs_data_t *settings)
 		ncfg.fps = 30;
 	ncfg.bitrate_kbps = (int)obs_data_get_int(settings, "bitrate_kbps");
 	if (ncfg.bitrate_kbps < 500)
-		ncfg.bitrate_kbps = 8000;
+		ncfg.bitrate_kbps = 4500;
 
 	snprintf(ncfg.codec, sizeof(ncfg.codec), "%s", obs_data_get_string(settings, "codec"));
 	if (!ncfg.codec[0])
@@ -638,14 +651,14 @@ static void mcam_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "port", MCAM_DEFAULT_PORT);
 	obs_data_set_default_bool(settings, "active", true);
 	obs_data_set_default_bool(settings, "auto_reconnect", true);
-	obs_data_set_default_bool(settings, "deactivate_when_hidden", false);
+	obs_data_set_default_bool(settings, "deactivate_when_hidden", true);
 	obs_data_set_default_bool(settings, "keep_last_frame", true);
 
 	obs_data_set_default_string(settings, "camera", "back");
 	obs_data_set_default_string(settings, "resolution", "1920x1080");
 	obs_data_set_default_int(settings, "fps", 30);
 	obs_data_set_default_string(settings, "codec", "h264");
-	obs_data_set_default_int(settings, "bitrate_kbps", 8000);
+	obs_data_set_default_int(settings, "bitrate_kbps", 4500);
 	obs_data_set_default_int(settings, "rotation", 0);
 	obs_data_set_default_bool(settings, "mirror", false);
 	obs_data_set_default_int(settings, "color_range", 0);

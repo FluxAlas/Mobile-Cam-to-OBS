@@ -34,6 +34,8 @@ typedef enum mcam_pkt_type {
 #define MCAM_FLAG_KEYFRAME     (1u << 0)
 #define MCAM_FLAG_CODEC_CONFIG (1u << 1)
 #define MCAM_FLAG_MIRRORED     (1u << 2)
+#define MCAM_FLAG_ROT_SHIFT    3u
+#define MCAM_FLAG_ROT_MASK     (0x3u << MCAM_FLAG_ROT_SHIFT) /* 0=0°, 1=90°, 2=180°, 3=270° CW */
 #define MCAM_FLAG_CH_MASK      0x0003u
 
 typedef struct mcam_header {

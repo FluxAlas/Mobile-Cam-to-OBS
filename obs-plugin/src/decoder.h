@@ -32,10 +32,20 @@ void mcam_decoder_destroy(mcam_decoder_t *dec);
 void mcam_decoder_reset(mcam_decoder_t *dec);
 
 /*
+ * Transform one planar image buffer: rotate clockwise by rotation_deg
+ * (0, 90, 180, or 270) and optionally mirror horizontally after rotation.
+ */
+void mcam_transform_plane(uint8_t *dst, int dst_ls,
+                          const uint8_t *src, int src_ls,
+                          int src_w, int src_h,
+                          int rotation_deg, bool mirror);
+
+/*
  * Decode one MCAM video packet (H264, HEVC, or MJPEG).
- * If mirror is true, output frame is horizontally mirrored in-place on a
- * reusable internal buffer. Returned pointers remain valid until the next
- * call to mcam_decoder_decode(), mcam_decoder_reset(), or mcam_decoder_destroy().
+ * If rotation_deg != 0 or mirror is true, output frame is rotated clockwise
+ * and then horizontally mirrored into a reusable internal buffer.
+ * Returned pointers remain valid until the next call to mcam_decoder_decode(),
+ * mcam_decoder_reset(), or mcam_decoder_destroy().
  *
  * Returns:
  *   1 = decoded frame ready in *out_frame
@@ -44,7 +54,7 @@ void mcam_decoder_reset(mcam_decoder_t *dec);
  */
 int mcam_decoder_decode(mcam_decoder_t *dec, uint8_t pkt_type,
                         const uint8_t *data, uint32_t size,
-                        uint64_t pts_us, bool mirror,
+                        uint64_t pts_us, int rotation_deg, bool mirror,
                         mcam_decoded_frame_t *out_frame);
 
 #ifdef __cplusplus

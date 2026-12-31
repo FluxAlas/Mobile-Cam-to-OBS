@@ -23,7 +23,8 @@ static void test_protocol_roundtrip(void)
 		.magic = MCAM_MAGIC,
 		.version = MCAM_VERSION,
 		.type = MCAM_PKT_VIDEO_H264,
-		.flags = MCAM_FLAG_KEYFRAME | MCAM_FLAG_CODEC_CONFIG,
+		.flags = MCAM_FLAG_KEYFRAME | MCAM_FLAG_CODEC_CONFIG |
+		         ((2u << MCAM_FLAG_ROT_SHIFT) & MCAM_FLAG_ROT_MASK), /* 180 deg */
 		.payload_len = 123456u,
 		.pts_us = 0x0102030405060708ULL,
 	};
@@ -36,6 +37,7 @@ static void test_protocol_roundtrip(void)
 	assert(out.version == in.version);
 	assert(out.type == in.type);
 	assert(out.flags == in.flags);
+	assert(((out.flags & MCAM_FLAG_ROT_MASK) >> MCAM_FLAG_ROT_SHIFT) * 90u == 180u);
 	assert(out.payload_len == in.payload_len);
 	assert(out.pts_us == in.pts_us);
 
@@ -62,7 +64,7 @@ static void test_protocol_roundtrip(void)
 	cfg.width = 1920;
 	cfg.height = 1080;
 	cfg.fps = 25;
-	cfg.bitrate_kbps = 8000;
+	cfg.bitrate_kbps = 4500;
 	snprintf(cfg.codec, sizeof(cfg.codec), "h264");
 	snprintf(cfg.antibanding, sizeof(cfg.antibanding), "50hz");
 	snprintf(cfg.wb, sizeof(cfg.wb), "auto");
@@ -76,7 +78,55 @@ static void test_protocol_roundtrip(void)
 	assert(mcam_json_get_string(json, "cmd", cmd, sizeof(cmd)));
 	assert(strcmp(cmd, "configure") == 0);
 	assert(mcam_json_get_int(json, "width", &w) && w == 1920);
-	printf("[PASS] protocol round-trip, rejection, and JSON helpers\n");
+	printf("[PASS] protocol round-trip, rotation flags, rejection, and JSON helpers\n");
+}
+
+static void test_plane_rotation_and_mirror_pixels(void)
+{
+	/*
+	 * 4x2 source plane:
+	 *   row 0: [10, 20, 30, 40]
+	 *   row 1: [50, 60, 70, 80]
+	 */
+	const uint8_t src[8] = {
+		10, 20, 30, 40,
+		50, 60, 70, 80,
+	};
+	uint8_t dst[8];
+
+	/* 0 deg, no mirror */
+	mcam_transform_plane(dst, 4, src, 4, 4, 2, 0, false);
+	assert(dst[0] == 10 && dst[3] == 40 && dst[4] == 50 && dst[7] == 80);
+
+	/* 0 deg, mirror */
+	mcam_transform_plane(dst, 4, src, 4, 4, 2, 0, true);
+	assert(dst[0] == 40 && dst[3] == 10 && dst[4] == 80 && dst[7] == 50);
+
+	/* 90 deg CW -> 2x4: row0=[50,10], row1=[60,20], row2=[70,30], row3=[80,40] */
+	mcam_transform_plane(dst, 2, src, 4, 4, 2, 90, false);
+	assert(dst[0] == 50 && dst[1] == 10 && dst[6] == 80 && dst[7] == 40);
+
+	/* 90 deg CW + mirror -> row0=[10,50], row3=[40,80] */
+	mcam_transform_plane(dst, 2, src, 4, 4, 2, 90, true);
+	assert(dst[0] == 10 && dst[1] == 50 && dst[6] == 40 && dst[7] == 80);
+
+	/* 180 deg -> row0=[80,70,60,50], row1=[40,30,20,10] */
+	mcam_transform_plane(dst, 4, src, 4, 4, 2, 180, false);
+	assert(dst[0] == 80 && dst[3] == 50 && dst[4] == 40 && dst[7] == 10);
+
+	/* 180 deg + mirror -> row0=[50,60,70,80], row1=[10,20,30,40] */
+	mcam_transform_plane(dst, 4, src, 4, 4, 2, 180, true);
+	assert(dst[0] == 50 && dst[3] == 80 && dst[4] == 10 && dst[7] == 40);
+
+	/* 270 deg CW -> 2x4: row0=[40,80], row1=[30,70], row2=[20,60], row3=[10,50] */
+	mcam_transform_plane(dst, 2, src, 4, 4, 2, 270, false);
+	assert(dst[0] == 40 && dst[1] == 80 && dst[6] == 10 && dst[7] == 50);
+
+	/* 270 deg CW + mirror -> row0=[80,40], row3=[50,10] */
+	mcam_transform_plane(dst, 2, src, 4, 4, 2, 270, true);
+	assert(dst[0] == 80 && dst[1] == 40 && dst[6] == 50 && dst[7] == 10);
+
+	printf("[PASS] all 8 (rotation x mirror) pixel mappings verified\n");
 }
 
 struct srv_ctx {
@@ -92,7 +142,7 @@ static void *mock_server_thread(void *arg)
 	if (conn < 0)
 		return NULL;
 
-	const char *hello = "{\"type\":\"hello\",\"ver\":1,\"model\":\"UnitTest\",\"battery\":95}";
+	const char *hello = "{\"type\":\"hello\",\"ver\":1,\"model\":\"UnitTest\",\"battery\":95,\"temp_c\":34.5}";
 	assert(mcam_send_packet(conn, MCAM_PKT_CONTROL_JSON, 0, 1000, hello, (uint32_t)strlen(hello)));
 
 	int16_t pcm[480];
@@ -102,7 +152,6 @@ static void *mock_server_thread(void *arg)
 
 	assert(mcam_send_packet(conn, MCAM_PKT_VIDEO_H264, MCAM_FLAG_KEYFRAME,
 	                        3000, ctx->h264_data, (uint32_t)ctx->h264_len));
-	/* Also send one PONG so client loop closes cleanly */
 	assert(mcam_send_packet(conn, MCAM_PKT_PONG, 0, 4000, NULL, 0));
 
 	usleep(100000);
@@ -185,6 +234,7 @@ static void test_tcp_and_decoder(void)
 	size_t rx_cap = 0;
 	volatile bool running = true;
 	bool got_hello = false, got_audio = false, got_frame = false, got_pong = false;
+	bool got_rot90 = false, got_rot180 = false, got_rot270_mirror = false;
 
 	for (int i = 0; i < 8; i++) {
 		mcam_header_t hdr;
@@ -201,18 +251,23 @@ static void test_tcp_and_decoder(void)
 			got_audio = true;
 		} else if (hdr.type == MCAM_PKT_VIDEO_H264) {
 			mcam_decoded_frame_t df;
-			int drc = mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us, false, &df);
-			if (drc == 1) {
+			if (mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us, 0, false, &df) == 1) {
 				assert(df.width == 640 && df.height == 360);
-				assert(df.data[0] != NULL && df.linesize[0] >= 640);
+				assert(!df.is_bt709); /* SD 640x360 */
 				got_frame = true;
 			}
-			/* Also test mirror path */
-			mcam_decoded_frame_t df_m;
-			int drc_m = mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us + 1, true, &df_m);
-			if (drc_m == 1) {
-				assert(df_m.width == 640 && df_m.height == 360);
-				got_frame = true;
+			if (mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us + 1, 90, false, &df) == 1) {
+				assert(df.width == 360 && df.height == 640);
+				assert(!df.is_bt709); /* rotated SD must stay BT.601 */
+				got_rot90 = true;
+			}
+			if (mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us + 2, 180, false, &df) == 1) {
+				assert(df.width == 640 && df.height == 360);
+				got_rot180 = true;
+			}
+			if (mcam_decoder_decode(dec, hdr.type, rx, hdr.payload_len, hdr.pts_us + 3, 270, true, &df) == 1) {
+				assert(df.width == 360 && df.height == 640);
+				got_rot270_mirror = true;
 			}
 		} else if (hdr.type == MCAM_PKT_PONG) {
 			got_pong = true;
@@ -220,19 +275,20 @@ static void test_tcp_and_decoder(void)
 		}
 	}
 
-	assert(got_hello && got_audio && got_frame && got_pong);
+	assert(got_hello && got_audio && got_frame && got_rot90 && got_rot180 && got_rot270_mirror && got_pong);
 	mcam_close_fd(&cfd);
 	pthread_join(tid, NULL);
 	close(lfd);
 	mcam_decoder_destroy(dec);
 	free(rx);
 	free(h264_buf);
-	printf("[PASS] TCP loopback + JSON + PCM16 audio + FFmpeg H.264 decode (640x360, normal + mirrored)\n");
+	printf("[PASS] TCP loopback + JSON + PCM16 audio + FFmpeg H.264 decode (0/90/180/270 + mirror)\n");
 }
 
 int main(void)
 {
 	test_protocol_roundtrip();
+	test_plane_rotation_and_mirror_pixels();
 	test_tcp_and_decoder();
 	printf("ALL OBS PLUGIN TESTS PASSED!\n");
 	return 0;

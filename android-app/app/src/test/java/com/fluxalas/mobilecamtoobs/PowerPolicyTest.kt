@@ -1,0 +1,73 @@
+package com.fluxalas.mobilecamtoobs
+
+import com.fluxalas.mobilecamtoobs.network.PowerPolicy
+import com.fluxalas.mobilecamtoobs.protocol.StreamProtocol
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PowerPolicyTest {
+
+    @Test
+    fun bitrateChangeDoesNotRestartSession() {
+        val base = StreamProtocol.CameraConfig(width = 1920, height = 1080, fps = 30, bitrateKbps = 4500)
+        val changedBitrate = base.copy(bitrateKbps = 8000)
+        assertFalse(base.requiresSessionRestart(changedBitrate))
+
+        assertTrue(base.requiresSessionRestart(base.copy(width = 1280, height = 720)))
+        assertTrue(base.requiresSessionRestart(base.copy(fps = 60)))
+        assertTrue(base.requiresSessionRestart(base.copy(codec = "hevc")))
+        assertTrue(base.requiresSessionRestart(base.copy(camera = "front")))
+    }
+
+    @Test
+    fun encodesOnlyWhenClientConnectedAndNotStandby() {
+        assertFalse(PowerPolicy.shouldEncode(serverRunning = false, clientConnected = false, standby = false))
+        assertFalse(PowerPolicy.shouldEncode(serverRunning = true, clientConnected = false, standby = false))
+        assertFalse(PowerPolicy.shouldEncode(serverRunning = true, clientConnected = true, standby = true))
+        assertTrue(PowerPolicy.shouldEncode(serverRunning = true, clientConnected = true, standby = false))
+    }
+
+    @Test
+    fun wifiLockSkippedForUsbLoopback() {
+        assertFalse(PowerPolicy.needsWifiLowLatencyLock(clientConnected = false, isLoopback = false))
+        assertFalse(PowerPolicy.needsWifiLowLatencyLock(clientConnected = true, isLoopback = true))
+        assertTrue(PowerPolicy.needsWifiLowLatencyLock(clientConnected = true, isLoopback = false))
+    }
+
+    @Test
+    fun thermalGovernorAppliesHysteresis() {
+        val t0 = PowerPolicy.computeThermalState(tempC = 35.0, androidThermalStatus = 0, currentTier = PowerPolicy.ThermalTier.NONE)
+        assertEquals(PowerPolicy.ThermalTier.NONE, t0.tier)
+        assertEquals(1.0f, t0.bitrateFactor, 0.001f)
+        assertFalse(t0.forceBlackout)
+
+        val t1 = PowerPolicy.computeThermalState(tempC = 40.5, androidThermalStatus = 0, currentTier = PowerPolicy.ThermalTier.NONE)
+        assertEquals(PowerPolicy.ThermalTier.MODERATE, t1.tier)
+        assertEquals(0.70f, t1.bitrateFactor, 0.001f)
+        assertTrue(t1.forceBlackout)
+
+        // Stay in MODERATE at 38°C (hysteresis deadband)
+        val hold = PowerPolicy.computeThermalState(tempC = 38.0, androidThermalStatus = 0, currentTier = PowerPolicy.ThermalTier.MODERATE)
+        assertEquals(PowerPolicy.ThermalTier.MODERATE, hold.tier)
+
+        // Recover cleanly at <= 36°C
+        val rec = PowerPolicy.computeThermalState(tempC = 35.8, androidThermalStatus = 0, currentTier = PowerPolicy.ThermalTier.MODERATE)
+        assertEquals(PowerPolicy.ThermalTier.NONE, rec.tier)
+
+        // Android thermal SEVERE (>= 3) jumps directly to SEVERE
+        val sev = PowerPolicy.computeThermalState(tempC = 39.0, androidThermalStatus = 3, currentTier = PowerPolicy.ThermalTier.NONE)
+        assertEquals(PowerPolicy.ThermalTier.SEVERE, sev.tier)
+        assertEquals(0.55f, sev.bitrateFactor, 0.001f)
+    }
+
+    @Test
+    fun rotationFlagsEncodeIntoBits3And4() {
+        assertEquals(0, StreamProtocol.encodeRotationFlags(0))
+        assertEquals(1 shl 3, StreamProtocol.encodeRotationFlags(90))
+        assertEquals(2 shl 3, StreamProtocol.encodeRotationFlags(180))
+        assertEquals(3 shl 3, StreamProtocol.encodeRotationFlags(270))
+        assertEquals(0, StreamProtocol.encodeRotationFlags(360))
+    }
+}

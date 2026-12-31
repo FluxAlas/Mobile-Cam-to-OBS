@@ -18,18 +18,19 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Single-client low-latency TCP server implementing MCAM v1.
- * Accepts both USB (ADB tunneled) and Wi-Fi clients on port 47470.
- * Bounded send queue drops oldest non-keyframe video packets on backpressure
- * so glass-to-glass latency stays minimal.
+ * Reuses a 20-byte header buffer, batches flushes across queued packets,
+ * reports loopback (USB ADB) vs Wi-Fi transport, and triggers keyframe
+ * recovery on congestion drops.
  */
 class StreamServer(
     private val port: Int,
     private val getCurrentConfig: () -> StreamProtocol.CameraConfig,
     private val getCameras: () -> List<String>,
     private val getBatteryInfo: () -> Pair<Int, Double>,
-    private val onClientConnected: (String) -> Unit,
+    private val onClientConnected: (remote: String, isLoopback: Boolean) -> Unit,
     private val onClientDisconnected: () -> Unit,
     private val onControlCommand: (StreamProtocol.ControlCommand) -> Unit,
+    private val onCongestionDrop: () -> Unit,
     private val onStats: (fps: Double, bitrateKbps: Int) -> Unit
 ) {
     companion object {
@@ -83,7 +84,6 @@ class StreamServer(
         if (!clientActive.get()) return
         val pkt = OutPacket(type, flags, ptsUs, data)
         if (!sendQueue.offer(pkt)) {
-            // Drop oldest non-keyframe video packet to prevent latency buildup
             val isKey = (flags and StreamProtocol.FLAG_KEYFRAME) != 0
             val iter = sendQueue.iterator()
             var dropped = false
@@ -99,7 +99,10 @@ class StreamServer(
                     break
                 }
             }
-            if (dropped || isKey) {
+            if (dropped) {
+                onCongestionDrop()
+                sendQueue.offer(pkt)
+            } else if (isKey) {
                 sendQueue.offer(pkt)
             }
         }
@@ -108,7 +111,6 @@ class StreamServer(
     private fun enqueueControl(type: Byte, flags: Int, ptsUs: Long, data: ByteArray) {
         if (!clientActive.get()) return
         if (!sendQueue.offer(OutPacket(type, flags, ptsUs, data))) {
-            // Make room by dropping oldest packet
             sendQueue.poll()
             sendQueue.offer(OutPacket(type, flags, ptsUs, data))
         }
@@ -139,8 +141,6 @@ class StreamServer(
                     if (running.get()) Log.w(TAG, "accept error: ${e.message}")
                     break
                 }
-
-                // Take over cleanly if a previous client socket lingered
                 closeClient()
                 handleClient(sock)
             }
@@ -155,16 +155,17 @@ class StreamServer(
         try {
             sock.tcpNoDelay = true
             sock.sendBufferSize = 1024 * 1024
-            sock.soTimeout = 1000
+            sock.soTimeout = 4000
             activeClient = sock
             sendQueue.clear()
             frameCounter.set(0)
             byteCounter.set(0)
             clientActive.set(true)
 
+            val isLoopback = sock.inetAddress?.isLoopbackAddress == true
             val remote = sock.remoteSocketAddress?.toString() ?: "client"
-            Log.i(TAG, "Client connected: $remote")
-            onClientConnected(remote)
+            Log.i(TAG, "Client connected: $remote (loopback=$isLoopback)")
+            onClientConnected(remote, isLoopback)
 
             val (bat, temp) = getBatteryInfo()
             val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
@@ -178,18 +179,36 @@ class StreamServer(
 
             val outStream = BufferedOutputStream(sock.getOutputStream(), 65536)
             val writerThread = Thread({
+                val headerBuf = ByteArray(StreamProtocol.HEADER_SIZE)
                 var statsStart = SystemClock.elapsedRealtime()
                 try {
                     while (running.get() && clientActive.get()) {
-                        val pkt = sendQueue.poll(200, TimeUnit.MILLISECONDS)
-                        if (pkt != null) {
-                            StreamProtocol.writePacket(outStream, pkt.type, pkt.flags, pkt.ptsUs, pkt.payload)
-                            byteCounter.addAndGet(pkt.payload.size.toLong())
-                            if (pkt.type == StreamProtocol.PKT_VIDEO_H264 ||
-                                pkt.type == StreamProtocol.PKT_VIDEO_HEVC ||
-                                pkt.type == StreamProtocol.PKT_VIDEO_MJPEG
-                            ) {
-                                frameCounter.incrementAndGet()
+                        val first = sendQueue.poll(250, TimeUnit.MILLISECONDS)
+                        if (first != null) {
+                            var pkt: OutPacket? = first
+                            var wroteAny = false
+                            while (pkt != null) {
+                                StreamProtocol.writePacket(
+                                    out = outStream,
+                                    type = pkt.type,
+                                    flags = pkt.flags,
+                                    ptsUs = pkt.ptsUs,
+                                    payload = pkt.payload,
+                                    reusableHeaderBuf = headerBuf,
+                                    flush = false
+                                )
+                                wroteAny = true
+                                byteCounter.addAndGet(pkt.payload.size.toLong())
+                                if (pkt.type == StreamProtocol.PKT_VIDEO_H264 ||
+                                    pkt.type == StreamProtocol.PKT_VIDEO_HEVC ||
+                                    pkt.type == StreamProtocol.PKT_VIDEO_MJPEG
+                                ) {
+                                    frameCounter.incrementAndGet()
+                                }
+                                pkt = sendQueue.poll()
+                            }
+                            if (wroteAny) {
+                                outStream.flush()
                             }
                         }
 

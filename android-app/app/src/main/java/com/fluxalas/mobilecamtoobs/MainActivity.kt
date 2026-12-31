@@ -7,13 +7,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Size
+import android.view.Display
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
@@ -26,8 +32,10 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.fluxalas.mobilecamtoobs.camera.PreviewTransform
 import com.fluxalas.mobilecamtoobs.network.CameraForegroundService
 import com.fluxalas.mobilecamtoobs.network.LanDiscovery
+import com.fluxalas.mobilecamtoobs.network.PowerPolicy
 import com.fluxalas.mobilecamtoobs.protocol.StreamProtocol
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
@@ -38,6 +46,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     private lateinit var previewView: TextureView
     private lateinit var focusRing: View
     private lateinit var statusDot: View
+    private lateinit var statusDotDrawable: GradientDrawable
     private lateinit var tvStatus: TextView
     private lateinit var tvEndpoint: TextView
     private lateinit var tvTelemetry: TextView
@@ -50,17 +59,37 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     private var bound = false
     private var config = StreamProtocol.CameraConfig()
     private var listenPort = StreamProtocol.DEFAULT_PORT
-    private var keepScreenOn = true
+    private var keepScreenOn = false
+    private var isBlackout = false
+    private var isClientConnected = false
+    private var cachedLocalIp: String? = null
     private var savedBrightness = -1f
+
+    // Preview geometry state for zero-stretch Matrix transform & tap-to-focus inverse
+    private var previewBufferSize = Size(960, 540)
+    private var sensorOrientation = 90
+    private var isFrontCamera = false
+    private var previewMatrix = Matrix()
+
+    private val displayManager by lazy { getSystemService(Context.DISPLAY_SERVICE) as DisplayManager }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                onDisplayRotationChanged()
+            }
+        }
+    }
 
     private val prefs by lazy { getSharedPreferences("mcam_prefs", Context.MODE_PRIVATE) }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results[Manifest.permission.CAMERA] == true) {
-            service?.cameraController?.startCamera(config, streaming = service?.isServerRunning == true)
-        } else {
+        if (results[Manifest.permission.CAMERA] == true && !isBlackout) {
+            service?.cameraController?.startCamera(config, streaming = service?.isServerRunning == true && isClientConnected)
+        } else if (results[Manifest.permission.CAMERA] != true) {
             Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
         }
     }
@@ -71,12 +100,14 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             service = svc
             bound = true
             svc.statusListener = this@MainActivity
-            if (previewView.isAvailable) {
+            svc.cameraController.setDisplayRotation(currentDisplayRotationDeg())
+            if (!isBlackout && previewView.isAvailable) {
                 svc.cameraController.attachPreview(previewView.surfaceTexture)
             }
-            if (hasCameraPermission()) {
-                svc.cameraController.startCamera(config, streaming = svc.isServerRunning)
+            if (!isBlackout && hasCameraPermission()) {
+                svc.cameraController.startCamera(config, streaming = false)
             }
+            configurePreviewTransform()
             refreshQuickButtons()
         }
 
@@ -93,10 +124,17 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         setContentView(R.layout.activity_main)
         loadPrefs()
         updateKeepScreenOn()
+        cachedLocalIp = LanDiscovery.getLocalIpv4()
 
         previewView = findViewById(R.id.previewView)
         focusRing = findViewById(R.id.focusRing)
         statusDot = findViewById(R.id.statusDot)
+        statusDotDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+        }
+        statusDot.background = statusDotDrawable
+
         tvStatus = findViewById(R.id.tvStatus)
         tvEndpoint = findViewById(R.id.tvEndpoint)
         tvTelemetry = findViewById(R.id.tvTelemetry)
@@ -106,13 +144,17 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         blackoutOverlay = findViewById(R.id.blackoutOverlay)
 
         updateEndpointLabel()
-        updateDotColor(ContextCompat.getColor(this, R.color.text_secondary))
 
         previewView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-                service?.cameraController?.attachPreview(surface)
+                configurePreviewTransform()
+                if (!isBlackout) {
+                    service?.cameraController?.attachPreview(surface)
+                }
             }
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
+                configurePreviewTransform()
+            }
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                 service?.cameraController?.attachPreview(null)
                 return true
@@ -121,11 +163,18 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         }
 
         previewView.setOnTouchListener { v, event ->
-            if (event.action == MotionEvent.ACTION_UP) {
-                val nx = (event.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                val ny = (event.y / v.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                showFocusRing(event.x, event.y)
-                service?.cameraController?.triggerAutoFocus(nx, ny)
+            if (event.action == MotionEvent.ACTION_UP && v.width > 0 && v.height > 0) {
+                val inv = Matrix()
+                if (previewMatrix.invert(inv)) {
+                    val pt = floatArrayOf(event.x, event.y)
+                    inv.mapPoints(pt)
+                    val uNat = pt[0] / v.width.toFloat()
+                    val vNat = pt[1] / v.height.toFloat()
+                    if (uNat in 0f..1f && vNat in 0f..1f) {
+                        showFocusRing(event.x, event.y)
+                        service?.cameraController?.triggerAutoFocus(uNat, vNat)
+                    }
+                }
             }
             true
         }
@@ -150,12 +199,14 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             if (svc.isServerRunning) {
                 svc.stopServer()
             } else {
+                cachedLocalIp = LanDiscovery.getLocalIpv4()
                 ContextCompat.startForegroundService(
                     this,
                     Intent(this, CameraForegroundService::class.java)
                 )
                 svc.startServer(listenPort, config)
             }
+            updateEndpointLabel()
             refreshQuickButtons()
         }
 
@@ -191,9 +242,39 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         }
 
         requestNeededPermissions()
-        val svcIntent = Intent(this, CameraForegroundService::class.java)
-        startService(svcIntent)
-        bindService(svcIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+        // Bind only — do NOT promote to a sticky background service until user taps Start Server
+        bindService(
+            Intent(this, CameraForegroundService::class.java),
+            serviceConnection,
+            Context.BIND_AUTO_CREATE
+        )
+    }
+
+    override fun onStart() {
+        super.onStart()
+        displayManager.registerDisplayListener(displayListener, null)
+        onDisplayRotationChanged()
+        if (!isBlackout && previewView.isAvailable) {
+            service?.cameraController?.attachPreview(previewView.surfaceTexture)
+            if (hasCameraPermission() && service?.isServerRunning == false) {
+                service?.cameraController?.startCamera(config, streaming = false)
+            }
+        }
+    }
+
+    override fun onStop() {
+        displayManager.unregisterDisplayListener(displayListener)
+        // Detach preview surface so ISP/GPU stop completely while screen is off or backgrounded
+        service?.cameraController?.attachPreview(null)
+        if (service?.isServerRunning == false) {
+            service?.cameraController?.stopCamera()
+        }
+        super.onStop()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        onDisplayRotationChanged()
     }
 
     override fun onDestroy() {
@@ -203,6 +284,44 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             bound = false
         }
         super.onDestroy()
+    }
+
+    private fun currentDisplayRotationDeg(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        return when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    private fun onDisplayRotationChanged() {
+        val deg = currentDisplayRotationDeg()
+        service?.cameraController?.setDisplayRotation(deg)
+        previewView.post { configurePreviewTransform() }
+    }
+
+    private fun configurePreviewTransform() {
+        val vw = previewView.width.toFloat()
+        val vh = previewView.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val m = PreviewTransform.buildMatrix(
+            viewW = vw,
+            viewH = vh,
+            bufW = previewBufferSize.width.toFloat(),
+            bufH = previewBufferSize.height.toFloat(),
+            sensorOrientation = sensorOrientation,
+            displayRotationDeg = currentDisplayRotationDeg(),
+            centerCrop = false
+        )
+        previewMatrix = m
+        previewView.setTransform(m)
     }
 
     private fun hasCameraPermission(): Boolean =
@@ -223,21 +342,32 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun setBlackoutMode(enable: Boolean) {
+        isBlackout = enable
         val lp = window.attributes
         if (enable) {
             savedBrightness = lp.screenBrightness
             lp.screenBrightness = 0.01f
             window.attributes = lp
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // Detach preview surface so ISP stops generating a second stream & GPU stops compositing
+            service?.cameraController?.attachPreview(null)
+            previewView.visibility = View.INVISIBLE
             blackoutOverlay.visibility = View.VISIBLE
         } else {
             lp.screenBrightness = savedBrightness
             window.attributes = lp
+            updateKeepScreenOn()
             blackoutOverlay.visibility = View.GONE
+            previewView.visibility = View.VISIBLE
+            if (previewView.isAvailable) {
+                service?.cameraController?.attachPreview(previewView.surfaceTexture)
+                configurePreviewTransform()
+            }
         }
     }
 
     private fun updateKeepScreenOn() {
-        if (keepScreenOn) {
+        if (keepScreenOn && !isBlackout) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -245,8 +375,10 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun showFocusRing(x: Float, y: Float) {
-        focusRing.x = x - focusRing.width / 2f
-        focusRing.y = y - focusRing.height / 2f
+        val halfW = (if (focusRing.width > 0) focusRing.width else focusRing.layoutParams.width) / 2f
+        val halfH = (if (focusRing.height > 0) focusRing.height else focusRing.layoutParams.height) / 2f
+        focusRing.x = x - halfW
+        focusRing.y = y - halfH
         focusRing.alpha = 1f
         focusRing.scaleX = 1.25f
         focusRing.scaleY = 1.25f
@@ -261,15 +393,11 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun updateDotColor(color: Int) {
-        val gd = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(color)
-        }
-        statusDot.background = gd
+        statusDotDrawable.setColor(color)
     }
 
     private fun updateEndpointLabel() {
-        val ip = LanDiscovery.getLocalIpv4()
+        val ip = cachedLocalIp
         tvEndpoint.text = if (ip != null) "Wi-Fi $ip:$listenPort  |  USB Ready" else "USB Ready  |  Port $listenPort"
     }
 
@@ -287,7 +415,9 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             ContextCompat.getColor(this, if (locked) R.color.accent_wait else R.color.text_primary)
         )
         btnLockAeAf.text = if (locked) "AE/AF Locked" else "AE/AF"
-        tvTelemetry.text = "${config.width}×${config.height} | ${config.fps} fps | ${config.codec.uppercase()}"
+        if (!isClientConnected) {
+            tvTelemetry.text = "${config.width}×${config.height} | ${config.fps} fps | ${config.codec.uppercase()}"
+        }
     }
 
     override fun onStatusChanged(
@@ -298,17 +428,27 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         bitrateKbps: Int,
         batteryPct: Int,
         tempC: Double,
+        thermalTier: PowerPolicy.ThermalTier,
         lastError: String?
     ) {
+        isClientConnected = clientConnected
+        // Skip UI invalidations completely while screen is dimmed/blacked out
+        if (isBlackout) return
+
         runOnUiThread {
-            updateEndpointLabel()
+            if (isBlackout) return@runOnUiThread
             when {
                 lastError != null -> {
                     tvStatus.text = lastError
                     updateDotColor(ContextCompat.getColor(this, R.color.accent_stop))
                 }
                 clientConnected -> {
-                    tvStatus.text = getString(R.string.status_connected)
+                    val thermalTag = when (thermalTier) {
+                        PowerPolicy.ThermalTier.SEVERE -> " (Thermal Saver)"
+                        PowerPolicy.ThermalTier.MODERATE -> " (Cool Mode)"
+                        PowerPolicy.ThermalTier.NONE -> ""
+                    }
+                    tvStatus.text = getString(R.string.status_connected) + thermalTag
                     updateDotColor(ContextCompat.getColor(this, R.color.accent_live))
                 }
                 serverRunning -> {
@@ -336,7 +476,32 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     override fun onConfigUpdated(cfg: StreamProtocol.CameraConfig) {
         config = cfg
         savePrefs()
-        runOnUiThread { refreshQuickButtons() }
+        if (!isBlackout) {
+            runOnUiThread { refreshQuickButtons() }
+        }
+    }
+
+    override fun onCameraMetricsChanged(
+        previewSize: Size,
+        streamSize: Size,
+        sensorOrientation: Int,
+        isFrontCamera: Boolean
+    ) {
+        runOnUiThread {
+            this.previewBufferSize = previewSize
+            this.sensorOrientation = sensorOrientation
+            this.isFrontCamera = isFrontCamera
+            configurePreviewTransform()
+        }
+    }
+
+    override fun onThermalBlackoutRequested() {
+        runOnUiThread {
+            if (!isBlackout) {
+                Toast.makeText(this, "Thermal saver enabled: screen dimmed", Toast.LENGTH_SHORT).show()
+                setBlackoutMode(true)
+            }
+        }
     }
 
     private fun showSettingsSheet() {
@@ -423,6 +588,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             )
             savePrefs()
             service?.applyConfigFromUi(config)
+            cachedLocalIp = LanDiscovery.getLocalIpv4()
             updateEndpointLabel()
             refreshQuickButtons()
             dialog.dismiss()
@@ -433,13 +599,13 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
     private fun loadPrefs() {
         listenPort = prefs.getInt("port", StreamProtocol.DEFAULT_PORT)
-        keepScreenOn = prefs.getBoolean("keep_awake", true)
+        keepScreenOn = prefs.getBoolean("keep_awake", false)
         config = StreamProtocol.CameraConfig(
             camera = prefs.getString("camera", "back") ?: "back",
             width = prefs.getInt("width", 1920),
             height = prefs.getInt("height", 1080),
             fps = prefs.getInt("fps", 30),
-            bitrateKbps = prefs.getInt("bitrate_kbps", 8000),
+            bitrateKbps = prefs.getInt("bitrate_kbps", 4500),
             codec = prefs.getString("codec", "h264") ?: "h264",
             antibanding = prefs.getString("antibanding", "50hz") ?: "50hz",
             wb = prefs.getString("wb", "auto") ?: "auto",

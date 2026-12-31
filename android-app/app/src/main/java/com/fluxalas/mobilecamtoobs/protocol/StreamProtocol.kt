@@ -28,7 +28,20 @@ object StreamProtocol {
     const val FLAG_KEYFRAME: Int = 1 shl 0
     const val FLAG_CODEC_CONFIG: Int = 1 shl 1
     const val FLAG_MIRRORED: Int = 1 shl 2
+    const val FLAG_ROT_SHIFT: Int = 3
+    const val FLAG_ROT_MASK: Int = 0x3 shl FLAG_ROT_SHIFT
     const val FLAG_CH_MASK: Int = 0x0003
+
+    fun encodeRotationFlags(streamRotCw: Int): Int {
+        val norm = ((streamRotCw % 360) + 360) % 360
+        val step = when (norm) {
+            90 -> 1
+            180 -> 2
+            270 -> 3
+            else -> 0
+        }
+        return (step shl FLAG_ROT_SHIFT) and FLAG_ROT_MASK
+    }
 
     data class PacketHeader(
         val magic: Int,
@@ -49,7 +62,7 @@ object StreamProtocol {
         val width: Int = 1920,
         val height: Int = 1080,
         val fps: Int = 30,
-        val bitrateKbps: Int = 8000,
+        val bitrateKbps: Int = 4500,
         val codec: String = "h264",
         val audio: Boolean = false,
         val audioRate: Int = 48000,
@@ -64,12 +77,15 @@ object StreamProtocol {
         val rotation: Int = 0,
         val mirror: Boolean = false
     ) {
+        /**
+         * Bitrate is intentionally excluded: live bitrate updates use
+         * MediaCodec PARAMETER_KEY_VIDEO_BITRATE without restarting Camera2.
+         */
         fun requiresSessionRestart(other: CameraConfig): Boolean {
             return camera != other.camera ||
                 width != other.width ||
                 height != other.height ||
                 fps != other.fps ||
-                bitrateKbps != other.bitrateKbps ||
                 codec != other.codec
         }
     }
@@ -120,17 +136,22 @@ object StreamProtocol {
         flags: Int,
         ptsUs: Long,
         payload: ByteArray?,
-        length: Int = payload?.size ?: 0
+        length: Int = payload?.size ?: 0,
+        reusableHeaderBuf: ByteArray? = null,
+        flush: Boolean = true
     ) {
         if (length < 0 || length > MAX_PAYLOAD_LEN) {
             throw IOException("Invalid MCAM payload length: $length")
         }
-        val hdr = packHeader(type, flags, length, ptsUs)
-        out.write(hdr)
+        val hdr = reusableHeaderBuf ?: ByteArray(HEADER_SIZE)
+        packHeader(type, flags, length, ptsUs, hdr)
+        out.write(hdr, 0, HEADER_SIZE)
         if (length > 0 && payload != null) {
             out.write(payload, 0, length)
         }
-        out.flush()
+        if (flush) {
+            out.flush()
+        }
     }
 
     @Throws(IOException::class)

@@ -15,6 +15,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
+import android.media.MediaCodec
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -24,16 +25,26 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import com.fluxalas.mobilecamtoobs.protocol.StreamProtocol
-import java.util.concurrent.Executors
+import java.util.concurrent.Executor
 import kotlin.math.abs
 
 /**
- * Complete Camera2 controller driving both live TextureView preview and
- * hardware H.264/H.265 MediaCodec encoder (or JPEG ImageReader for MJPEG).
+ * Low-power, orientation-accurate Camera2 controller:
+ * - Independent low-res preview surface (<= 960x540 while streaming)
+ * - Zero-GPU stream rotation signaled in MCAM header flags bits 3-4
+ * - Single reusable handler-backed Executor (no thread leaks)
+ * - EIS/TNR/Edge disabled for tripod lectures
+ * - Dynamic live bitrate updates without session restart
  */
 class CameraController(
-    private val context: Context,
+    context: Context,
     private val onEncodedFrame: (pktType: Byte, flags: Int, ptsUs: Long, data: ByteArray) -> Unit,
+    private val onCameraMetricsChanged: (
+        previewSize: Size,
+        streamSize: Size,
+        sensorOrientation: Int,
+        isFrontCamera: Boolean
+    ) -> Unit,
     private val onError: (String) -> Unit
 ) {
     companion object {
@@ -43,6 +54,7 @@ class CameraController(
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
+    private val sessionExecutor = Executor { cmd -> bgHandler?.post(cmd) ?: cmd.run() }
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -63,8 +75,45 @@ class CameraController(
     var actualSize: Size = Size(1920, 1080)
         private set
 
+    @Volatile
+    var previewSize: Size = Size(960, 540)
+        private set
+
+    @Volatile
+    var sensorOrientation: Int = 90
+        private set
+
+    @Volatile
+    var isFrontCamera: Boolean = false
+        private set
+
+    @Volatile
+    var displayRotationDeg: Int = 90
+
+    @Volatile
+    private var bitrateFactor: Float = 1.0f
+
+    @Volatile
+    private var maxFpsOverride: Int = 60
+
     private var isRunning = false
     private var isStreaming = false
+    private val afRestoreRunnable = Runnable { applyLiveControls() }
+
+    private fun effectiveBitrateKbps(cfg: StreamProtocol.CameraConfig): Int =
+        (cfg.bitrateKbps * bitrateFactor).toInt().coerceIn(500, 25000)
+
+    private fun effectiveFps(cfg: StreamProtocol.CameraConfig): Int =
+        minOf(cfg.fps, maxFpsOverride)
+
+    private fun currentRotFlags(): Int {
+        val rotCw = PreviewTransform.computeStreamRotationCw(
+            sensorOrientation = sensorOrientation,
+            displayRotationDeg = displayRotationDeg,
+            isFront = isFrontCamera
+        )
+        return StreamProtocol.encodeRotationFlags(rotCw)
+    }
 
     fun listCameraLabels(): List<String> {
         return try {
@@ -101,11 +150,33 @@ class CameraController(
         bgHandler = null
     }
 
+    fun setThermalLimits(newBitrateFactor: Float, newMaxFps: Int) {
+        startThread()
+        bgHandler?.post {
+            val prevFps = effectiveFps(currentConfig)
+            bitrateFactor = newBitrateFactor.coerceIn(0.4f, 1.0f)
+            maxFpsOverride = newMaxFps.coerceIn(15, 60)
+            videoEncoder?.updateBitrate(effectiveBitrateKbps(currentConfig))
+            if (isRunning && effectiveFps(currentConfig) != prevFps) {
+                applyLiveControls()
+            }
+        }
+    }
+
+    fun setDisplayRotation(rotDeg: Int) {
+        displayRotationDeg = ((rotDeg % 360) + 360) % 360
+    }
+
     fun attachPreview(surfaceTexture: SurfaceTexture?) {
         startThread()
         bgHandler?.post {
+            if (previewTexture === surfaceTexture) return@post
             previewTexture = surfaceTexture
-            if (isRunning) {
+            if (!isRunning) return@post
+            if (previewTexture == null && !isStreaming) {
+                // Neither preview nor streaming active -> close camera completely
+                closeCameraInternal()
+            } else {
                 recreateSession()
             }
         }
@@ -121,6 +192,7 @@ class CameraController(
                 isStreaming != streaming ||
                 currentConfig.requiresSessionRestart(config)
 
+            val bitrateChanged = currentConfig.bitrateKbps != config.bitrateKbps
             currentConfig = config
             isRunning = true
             isStreaming = streaming
@@ -130,6 +202,9 @@ class CameraController(
             } else if (needSession) {
                 recreateSession()
             } else {
+                if (bitrateChanged) {
+                    videoEncoder?.updateBitrate(effectiveBitrateKbps(config))
+                }
                 applyLiveControls()
             }
         }
@@ -145,7 +220,12 @@ class CameraController(
             when {
                 prev.camera != config.camera || cameraDevice == null -> openCameraInternal(config.camera)
                 prev.requiresSessionRestart(config) -> recreateSession()
-                else -> applyLiveControls()
+                else -> {
+                    if (prev.bitrateKbps != config.bitrateKbps) {
+                        videoEncoder?.updateBitrate(effectiveBitrateKbps(config))
+                    }
+                    applyLiveControls()
+                }
             }
         }
     }
@@ -155,7 +235,13 @@ class CameraController(
         bgHandler?.post {
             if (isStreaming == streaming) return@post
             isStreaming = streaming
-            if (isRunning) {
+            if (!isStreaming && previewTexture == null) {
+                isRunning = false
+                closeCameraInternal()
+            } else if (streaming && cameraDevice == null) {
+                isRunning = true
+                openCameraInternal(currentConfig.camera)
+            } else if (isRunning) {
                 recreateSession()
             }
         }
@@ -163,6 +249,7 @@ class CameraController(
 
     fun stopCamera() {
         bgHandler?.post {
+            bgHandler?.removeCallbacks(afRestoreRunnable)
             isRunning = false
             isStreaming = false
             closeCameraInternal()
@@ -175,31 +262,60 @@ class CameraController(
         }
     }
 
-    fun triggerAutoFocus(normX: Float = 0.5f, normY: Float = 0.5f) {
+    /**
+     * Trigger AF/AE around normalized natural-orientation preview coords (uNat, vNat).
+     * Holds AF_MODE_AUTO for 1.5s so focus converges instead of immediately cancelling.
+     */
+    fun triggerAutoFocus(uNat: Float = 0.5f, vNat: Float = 0.5f) {
         bgHandler?.post {
             val builder = previewRequestBuilder ?: return@post
             val session = captureSession ?: return@post
             val chars = activeCharacteristics ?: return@post
             try {
+                val (sx, sy) = PreviewTransform.mapNormalizedTouchToSensor(
+                    uNat = uNat.coerceIn(0f, 1f),
+                    vNat = vNat.coerceIn(0f, 1f),
+                    sensorOrientation = sensorOrientation,
+                    isFront = isFrontCamera
+                )
                 val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
                 val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                 if (maxAf > 0 && activeRect != null) {
-                    val cx = (normX.coerceIn(0.05f, 0.95f) * activeRect.width()).toInt()
-                    val cy = (normY.coerceIn(0.05f, 0.95f) * activeRect.height()).toInt()
-                    val rw = activeRect.width() / 6
-                    val rh = activeRect.height() / 6
+                    val z = currentConfig.zoom.coerceIn(1.0f, 5.0f)
+                    val zoomW = activeRect.width() / z
+                    val zoomH = activeRect.height() / z
+                    val bufAspect = actualSize.width.toFloat() / actualSize.height.toFloat()
+                    val visW: Float
+                    val visH: Float
+                    if (zoomW / zoomH > bufAspect) {
+                        visH = zoomH
+                        visW = zoomH * bufAspect
+                    } else {
+                        visW = zoomW
+                        visH = zoomW / bufAspect
+                    }
+                    val visLeft = activeRect.centerX() - visW / 2f
+                    val visTop = activeRect.centerY() - visH / 2f
+
+                    val cx = (visLeft + sx * visW).toInt()
+                    val cy = (visTop + sy * visH).toInt()
+                    val rw = (visW / 6f).toInt().coerceAtLeast(1)
+                    val rh = (visH / 6f).toInt().coerceAtLeast(1)
                     val left = (cx - rw / 2).coerceIn(0, activeRect.width() - rw)
                     val top = (cy - rh / 2).coerceIn(0, activeRect.height() - rh)
-                    val rect = Rect(left, top, left + rw, top + rh)
-                    val mr = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX)
+                    val mr = MeteringRectangle(Rect(left, top, left + rw, top + rh), MeteringRectangle.METERING_WEIGHT_MAX)
                     builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr))
                     builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr))
                 }
+                bgHandler?.removeCallbacks(afRestoreRunnable)
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
                 session.capture(builder.build(), null, bgHandler)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                applyLiveControls()
+                session.setRepeatingRequest(builder.build(), null, bgHandler)
+                if (!currentConfig.afLock) {
+                    bgHandler?.postDelayed(afRestoreRunnable, 1500L)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "AF trigger failed: ${e.message}")
             }
@@ -225,33 +341,54 @@ class CameraController(
         return ids[0]
     }
 
-    private fun pickClosestSize(chars: CameraCharacteristics, reqW: Int, reqH: Int, isMjpeg: Boolean): Size {
+    private fun pickClosestSize(
+        chars: CameraCharacteristics,
+        reqW: Int,
+        reqH: Int,
+        isMjpeg: Boolean,
+        forPreview: Boolean = false
+    ): Size {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return Size(1280, 720)
-        val fmt = if (isMjpeg) ImageFormat.JPEG else SurfaceTexture::class.java
-        val sizes = if (isMjpeg) {
-            map.getOutputSizes(ImageFormat.JPEG)
-        } else {
-            map.getOutputSizes(SurfaceTexture::class.java)
-        } ?: return Size(1280, 720)
+        val sizes: Array<Size> = when {
+            forPreview -> map.getOutputSizes(SurfaceTexture::class.java) ?: return Size(960, 540)
+            isMjpeg -> map.getOutputSizes(ImageFormat.JPEG) ?: return Size(1280, 720)
+            else -> {
+                val encSizes = map.getOutputSizes(MediaCodec::class.java)
+                val texSizes = map.getOutputSizes(SurfaceTexture::class.java)
+                if (encSizes != null && texSizes != null) {
+                    val texSet = texSizes.toSet()
+                    val both = encSizes.filter { texSet.contains(it) }.toTypedArray()
+                    if (both.isNotEmpty()) both else encSizes
+                } else {
+                    encSizes ?: texSizes ?: return Size(1280, 720)
+                }
+            }
+        }
 
-        val exact = sizes.firstOrNull { it.width == reqW && it.height == reqH }
-        if (exact != null) return exact
+        val targetAspect = reqW.toFloat() / reqH.toFloat()
+        if (!forPreview) {
+            sizes.firstOrNull { it.width == reqW && it.height == reqH }?.let { return it }
+        }
 
         return sizes.minByOrNull { s ->
-            abs(s.width - reqW) * 2 + abs(s.height - reqH) * 2 +
-                if (s.width * s.height > reqW * reqH) 500 else 0
-        } ?: Size(1280, 720)
+            val aspectErr = abs((s.width.toFloat() / s.height.toFloat()) - targetAspect) * 4000f
+            val sizeErr = abs(s.width - reqW) + abs(s.height - reqH)
+            val overPenalty = if (forPreview && (s.width > reqW || s.height > reqH)) 1500f else 0f
+            aspectErr + sizeErr + overPenalty
+        } ?: Size(if (forPreview) 960 else 1280, if (forPreview) 540 else 720)
     }
 
-    private fun pickFpsRange(chars: CameraCharacteristics, reqFps: Int): Range<Int>? {
+    private fun pickFpsRange(chars: CameraCharacteristics, reqFps: Int, streaming: Boolean): Range<Int>? {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?: return null
-        // Prefer exact locked range [fps, fps] for steady anti-flicker framing
+        if (!streaming) {
+            // Allow lower frame rate during idle preview to save ISP & sensor power
+            ranges.filter { it.upper <= minOf(30, reqFps) && it.lower <= 15 }
+                .maxByOrNull { it.upper }?.let { return it }
+        }
         ranges.firstOrNull { it.lower == reqFps && it.upper == reqFps }?.let { return it }
-        // Next prefer upper == reqFps with highest lower
         ranges.filter { it.upper == reqFps }.maxByOrNull { it.lower }?.let { return it }
-        // Closest upper <= reqFps or smallest diff
         return ranges.minByOrNull { abs(it.upper - reqFps) * 10 + abs(it.lower - reqFps) }
     }
 
@@ -260,7 +397,12 @@ class CameraController(
         closeCameraInternal()
         try {
             activeCameraId = resolveCameraId(cameraSpec)
-            activeCharacteristics = cameraManager.getCameraCharacteristics(activeCameraId)
+            val chars = cameraManager.getCameraCharacteristics(activeCameraId)
+            activeCharacteristics = chars
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            isFrontCamera = chars.get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_FRONT
+
             cameraManager.openCamera(activeCameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
@@ -285,6 +427,7 @@ class CameraController(
     }
 
     private fun closeSessionAndEncoders() {
+        bgHandler?.removeCallbacks(afRestoreRunnable)
         try {
             captureSession?.close()
         } catch (_: Exception) {
@@ -350,14 +493,27 @@ class CameraController(
 
         val cfg = currentConfig
         val useMjpeg = cfg.codec.equals("mjpeg", ignoreCase = true)
-        val size = pickClosestSize(chars, cfg.width, cfg.height, useMjpeg)
-        actualSize = size
+        val streamSize = pickClosestSize(chars, cfg.width, cfg.height, useMjpeg, forPreview = false)
+        actualSize = streamSize
+
+        // Independent lower-resolution preview surface cuts ISP scaler & GPU cost significantly
+        val maxPrevW = if (isStreaming) 960 else 1280
+        val maxPrevH = if (isStreaming) 540 else 720
+        val pSize = pickClosestSize(
+            chars,
+            minOf(streamSize.width, maxPrevW),
+            minOf(streamSize.height, maxPrevH),
+            isMjpeg = false,
+            forPreview = true
+        )
+        previewSize = pSize
+        onCameraMetricsChanged(pSize, streamSize, sensorOrientation, isFrontCamera)
 
         val surfaces = mutableListOf<Surface>()
         val targetSurfaces = mutableListOf<Surface>()
 
         previewTexture?.let { st ->
-            st.setDefaultBufferSize(size.width, size.height)
+            st.setDefaultBufferSize(pSize.width, pSize.height)
             val ps = Surface(st)
             previewSurface = ps
             surfaces.add(ps)
@@ -366,7 +522,7 @@ class CameraController(
 
         if (isStreaming) {
             if (useMjpeg) {
-                val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 3)
+                val reader = ImageReader.newInstance(streamSize.width, streamSize.height, ImageFormat.JPEG, 3)
                 reader.setOnImageAvailableListener({ r ->
                     val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
@@ -376,7 +532,7 @@ class CameraController(
                         val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000L
                         onEncodedFrame(
                             StreamProtocol.PKT_VIDEO_MJPEG,
-                            StreamProtocol.FLAG_KEYFRAME,
+                            StreamProtocol.FLAG_KEYFRAME or currentRotFlags(),
                             ptsUs,
                             jpeg
                         )
@@ -389,12 +545,14 @@ class CameraController(
                 targetSurfaces.add(reader.surface)
             } else {
                 val enc = VideoEncoder(
-                    width = size.width,
-                    height = size.height,
-                    fps = cfg.fps,
-                    bitrateKbps = cfg.bitrateKbps,
+                    width = streamSize.width,
+                    height = streamSize.height,
+                    fps = effectiveFps(cfg),
+                    bitrateKbps = effectiveBitrateKbps(cfg),
                     codecName = cfg.codec,
-                    onFrame = onEncodedFrame
+                    onFrame = { pktType, flags, ptsUs, data ->
+                        onEncodedFrame(pktType, flags or currentRotFlags(), ptsUs, data)
+                    }
                 )
                 if (enc.start()) {
                     videoEncoder = enc
@@ -403,7 +561,7 @@ class CameraController(
                         targetSurfaces.add(es)
                     }
                 } else {
-                    onError("Hardware encoder failed for ${cfg.codec} ${size.width}x${size.height}")
+                    onError("Hardware encoder failed for ${cfg.codec} ${streamSize.width}x${streamSize.height}")
                 }
             }
         }
@@ -433,7 +591,7 @@ class CameraController(
                 val sessCfg = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
                     configs,
-                    Executors.newSingleThreadExecutor(),
+                    sessionExecutor,
                     callback
                 )
                 dev.createCaptureSession(sessCfg)
@@ -454,9 +612,26 @@ class CameraController(
         val cfg = currentConfig
 
         try {
-            // FPS range
-            pickFpsRange(chars, cfg.fps)?.let {
+            // FPS range (variable/lower when idle preview)
+            pickFpsRange(chars, effectiveFps(cfg), isStreaming)?.let {
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            }
+
+            // Disable heavy EIS/TNR/Edge Enhancement for stationary lecture cameras
+            val availStab = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            if (availStab == null || availStab.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+            }
+            val availNr = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            if (availNr != null && availNr.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+            }
+            val availEdge = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            if (availEdge != null && availEdge.contains(CameraMetadata.EDGE_MODE_FAST)) {
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             }
 
             // Anti-banding (50Hz prevents flicker under Iran/EU lights)
