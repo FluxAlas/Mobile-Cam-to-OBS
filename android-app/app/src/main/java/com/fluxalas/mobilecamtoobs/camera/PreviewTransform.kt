@@ -117,6 +117,25 @@ object PreviewTransform {
     }
 
     /**
+     * Effective clockwise rotation (0, 90, 180, or 270) applied to the raw
+     * sensor stream on OBS. When [landscapeLock] is true, output is clamped
+     * directly to {0, 180} so Camera2 W>H buffers stay landscape on BOTH
+     * portrait-natural phones and landscape-natural tablets/foldables.
+     */
+    fun computeEffectiveStreamRotationCw(
+        sensorOrientation: Int,
+        displayRotationDeg: Int,
+        lastLandscapeStreamRotCw: Int,
+        isFront: Boolean,
+        landscapeLock: Boolean
+    ): Int {
+        val raw = computeStreamRotationCw(sensorOrientation, displayRotationDeg, isFront)
+        if (!landscapeLock) return raw
+        if (raw == 0 || raw == 180) return raw
+        return if (lastLandscapeStreamRotCw == 180) 180 else 0
+    }
+
+    /**
      * Map normalized natural-orientation (ROTATION_0) preview coordinates
      * (uNat, vNat) in [0, 1] into normalized raw sensor buffer coordinates (sx, sy).
      */

@@ -69,17 +69,32 @@ static void test_protocol_roundtrip(void)
 	snprintf(cfg.antibanding, sizeof(cfg.antibanding), "50hz");
 	snprintf(cfg.wb, sizeof(cfg.wb), "auto");
 	cfg.zoom = 1.5;
-	cfg.landscape_lock = true;
 
 	char json[1024];
-	int n = mcam_format_config_json(&cfg, json, sizeof(json));
-	assert(n > 20 && (size_t)n < sizeof(json));
+	int n;
 	char cmd[32] = {0};
 	int w = 0;
+
+	/* Follow Phone (default 0): must omit landscape_lock key completely */
+	cfg.landscape_lock_mode = MCAM_LANDSCAPE_FOLLOW_PHONE;
+	n = mcam_format_config_json(&cfg, json, sizeof(json));
+	assert(n > 20 && (size_t)n < sizeof(json));
 	assert(mcam_json_get_string(json, "cmd", cmd, sizeof(cmd)));
 	assert(strcmp(cmd, "configure") == 0);
 	assert(mcam_json_get_int(json, "width", &w) && w == 1920);
+	assert(strstr(json, "landscape_lock") == NULL);
+
+	/* Force Landscape (1): emits "landscape_lock":true */
+	cfg.landscape_lock_mode = MCAM_LANDSCAPE_LOCK;
+	n = mcam_format_config_json(&cfg, json, sizeof(json));
+	assert(n > 20 && (size_t)n < sizeof(json));
 	assert(strstr(json, "\"landscape_lock\":true") != NULL);
+
+	/* Allow Auto-Rotate (2): emits "landscape_lock":false */
+	cfg.landscape_lock_mode = MCAM_LANDSCAPE_UNLOCK;
+	n = mcam_format_config_json(&cfg, json, sizeof(json));
+	assert(n > 20 && (size_t)n < sizeof(json));
+	assert(strstr(json, "\"landscape_lock\":false") != NULL);
 	printf("[PASS] protocol round-trip, rotation flags, rejection, and JSON helpers\n");
 }
 

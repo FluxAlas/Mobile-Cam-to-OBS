@@ -543,6 +543,12 @@ int mcam_format_config_json(const mcam_config_t *cfg, char *out, size_t out_size
 	json_escape(cfg->antibanding[0] ? cfg->antibanding : "50hz", ab_esc, sizeof(ab_esc));
 	json_escape(cfg->wb[0] ? cfg->wb : "auto", wb_esc, sizeof(wb_esc));
 
+	const char *lock_suffix = "";
+	if (cfg->landscape_lock_mode == MCAM_LANDSCAPE_LOCK)
+		lock_suffix = ",\"landscape_lock\":true";
+	else if (cfg->landscape_lock_mode == MCAM_LANDSCAPE_UNLOCK)
+		lock_suffix = ",\"landscape_lock\":false";
+
 	return snprintf(
 		out, out_size,
 		"{\"cmd\":\"configure\",\"camera\":\"%s\",\"width\":%d,\"height\":%d,"
@@ -550,7 +556,7 @@ int mcam_format_config_json(const mcam_config_t *cfg, char *out, size_t out_size
 		"\"audio\":%s,\"audio_rate\":%d,\"audio_channels\":%d,"
 		"\"antibanding\":\"%s\",\"ae_lock\":%s,\"af_lock\":%s,"
 		"\"ev\":%d,\"wb\":\"%s\",\"zoom\":%.2f,\"torch\":%s,"
-		"\"rotation\":%d,\"mirror\":%s,\"landscape_lock\":%s}",
+		"\"rotation\":%d,\"mirror\":%s%s}",
 		cam_esc, cfg->width, cfg->height, cfg->fps, cfg->bitrate_kbps,
 		codec_esc,
 		cfg->audio ? "true" : "false",
@@ -563,7 +569,7 @@ int mcam_format_config_json(const mcam_config_t *cfg, char *out, size_t out_size
 		cfg->torch ? "true" : "false",
 		cfg->rotation,
 		cfg->mirror ? "true" : "false",
-		cfg->landscape_lock ? "true" : "false");
+		lock_suffix);
 }
 
 /* ---------- Wi-Fi UDP discovery ---------- */

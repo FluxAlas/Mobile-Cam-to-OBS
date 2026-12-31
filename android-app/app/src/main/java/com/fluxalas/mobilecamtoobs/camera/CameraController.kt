@@ -98,9 +98,6 @@ class CameraController(
     var lastLandscapeRotDeg: Int = 90
 
     @Volatile
-    private var landscapeLock: Boolean = false
-
-    @Volatile
     private var bitrateFactor: Float = 1.0f
 
     @Volatile
@@ -116,6 +113,7 @@ class CameraController(
     private var rotSensorOri: Int = 90
     private var rotDispDeg: Int = 90
     private var rotLastLandscapeDeg: Int = 90
+    private var rotLastLandscapeStreamRotCw: Int = 0
     private var rotIsFront: Boolean = false
     private var rotLandscapeLock: Boolean = false
 
@@ -131,23 +129,34 @@ class CameraController(
         minOf(cfg.fps, maxFpsOverride)
 
     private fun currentRotFlags(): Int {
-        val effRot: Int
         val sOri: Int
+        val dispDeg: Int
+        val lastStreamRot: Int
         val front: Boolean
+        val lock: Boolean
         synchronized(rotLock) {
-            val lock = rotLandscapeLock || currentConfig.landscapeLock
-            effRot = PreviewTransform.resolveEffectiveDisplayRotation(
-                currentDisplayRotDeg = rotDispDeg,
-                lastLandscapeRotDeg = rotLastLandscapeDeg,
-                landscapeLock = lock
-            )
             sOri = rotSensorOri
+            dispDeg = rotDispDeg
+            lastStreamRot = rotLastLandscapeStreamRotCw
             front = rotIsFront
+            lock = rotLandscapeLock
         }
-        val rotCw = PreviewTransform.computeStreamRotationCw(
+        val raw = PreviewTransform.computeStreamRotationCw(
             sensorOrientation = sOri,
-            displayRotationDeg = effRot,
+            displayRotationDeg = dispDeg,
             isFront = front
+        )
+        if (raw == 0 || raw == 180) {
+            synchronized(rotLock) {
+                rotLastLandscapeStreamRotCw = raw
+            }
+        }
+        val rotCw = PreviewTransform.computeEffectiveStreamRotationCw(
+            sensorOrientation = sOri,
+            displayRotationDeg = dispDeg,
+            lastLandscapeStreamRotCw = lastStreamRot,
+            isFront = front,
+            landscapeLock = lock
         )
         return StreamProtocol.encodeRotationFlags(rotCw)
     }
@@ -226,9 +235,9 @@ class CameraController(
     }
 
     fun setLandscapeLock(locked: Boolean) {
-        landscapeLock = locked
         synchronized(rotLock) {
             rotLandscapeLock = locked
+            currentConfig = currentConfig.copy(landscapeLock = locked)
         }
     }
 
@@ -301,11 +310,13 @@ class CameraController(
     }
 
     fun ensurePreviewActive(surfaceTexture: SurfaceTexture?, config: StreamProtocol.CameraConfig) {
+        synchronized(rotLock) {
+            rotLandscapeLock = config.landscapeLock
+        }
         startThread()
         bgHandler?.post {
             previewTexture = surfaceTexture
             currentConfig = config
-            setLandscapeLock(config.landscapeLock)
             if (surfaceTexture == null) return@post
             isRunning = true
             if (cameraDevice == null) {
@@ -317,6 +328,9 @@ class CameraController(
     }
 
     fun startCamera(config: StreamProtocol.CameraConfig, streaming: Boolean) {
+        synchronized(rotLock) {
+            rotLandscapeLock = config.landscapeLock
+        }
         startThread()
         bgHandler?.post {
             val needReopen = !isRunning ||
@@ -345,11 +359,13 @@ class CameraController(
     }
 
     fun updateConfig(config: StreamProtocol.CameraConfig) {
+        synchronized(rotLock) {
+            rotLandscapeLock = config.landscapeLock
+        }
         startThread()
         bgHandler?.post {
             val prev = currentConfig
             currentConfig = config
-            setLandscapeLock(config.landscapeLock)
             if (!isRunning) return@post
 
             when {

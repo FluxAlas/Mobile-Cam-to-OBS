@@ -74,10 +74,10 @@ Every message starts with a **20-byte Big-Endian header**, followed by `payload_
   "zoom": 1.0,
   "torch": false,
   "rotation": 0,
-  "mirror": false,
-  "landscape_lock": false
+  "mirror": false
 }
 ```
+- Optional field: `"landscape_lock": true | false`. When OBS Orientation Lock is set to **Follow Phone (default)**, this key is omitted so the phone's own lock toggle is preserved across reconnects and unrelated OBS setting changes.
 
 ### OBS → Phone: `keyframe` & `autofocus`
 ```json

@@ -103,4 +103,29 @@ class PreviewTransformTest {
         // Fallback if lastLandscapeRotDeg was somehow portrait
         assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(0, 0, landscapeLock = true))
     }
+
+    @Test
+    fun effectiveStreamRotationCwLocksLandscapeAcrossPhonesAndTablets() {
+        // Back phone (sensor=90), locked: stream rotation stays in {0, 180}
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(90, 90, 180, isFront = false, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(90, 270, 0, isFront = false, landscapeLock = true))
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(90, 0, 0, isFront = false, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(90, 180, 180, isFront = false, landscapeLock = true))
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(90, 0, 90, isFront = false, landscapeLock = true))
+
+        // Front phone (sensor=270), locked
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(270, 90, 180, isFront = true, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(270, 270, 0, isFront = true, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(270, 0, 180, isFront = true, landscapeLock = true))
+
+        // Landscape-natural tablet (sensor=0), locked
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(0, 0, 180, isFront = false, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(0, 180, 0, isFront = false, landscapeLock = true))
+        assertEquals(0, PreviewTransform.computeEffectiveStreamRotationCw(0, 90, 0, isFront = false, landscapeLock = true))
+        assertEquals(180, PreviewTransform.computeEffectiveStreamRotationCw(0, 270, 180, isFront = false, landscapeLock = true))
+
+        // Unlocked: portrait rotations pass through
+        assertEquals(90, PreviewTransform.computeEffectiveStreamRotationCw(90, 0, 0, isFront = false, landscapeLock = false))
+        assertEquals(270, PreviewTransform.computeEffectiveStreamRotationCw(270, 0, 0, isFront = true, landscapeLock = false))
+    }
 }

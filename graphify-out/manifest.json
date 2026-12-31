@@ -1,14 +1,14 @@
 {
   "android-app/app/build.gradle.kts": {
-    "mtime": 1798726792.099942,
-    "seen": 1798727443.5248182,
-    "ast_hash": "e07611e1bc47dc8f4f9c07a0760ca4ca",
+    "mtime": 1798728498.542561,
+    "seen": 1798728617.8707466,
+    "ast_hash": "6e38604cc301f7c5487aaf1b4b416187",
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/MainActivity.kt": {
-    "mtime": 1798727313.5339646,
-    "seen": 1798727443.5248241,
-    "ast_hash": "8f9c3c49099e559890855965d5c6267b",
+    "mtime": 1798728537.4107118,
+    "seen": 1798728617.870752,
+    "ast_hash": "ab24e7c9030aa638e81bf12f9a52f8b3",
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/audio/AudioStreamer.kt": {
@@ -18,15 +18,15 @@
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/camera/CameraController.kt": {
-    "mtime": 1798727190.2864866,
-    "seen": 1798727443.5248277,
-    "ast_hash": "95d77948b86224bce0884448aad788e6",
+    "mtime": 1798728537.3687115,
+    "seen": 1798728617.8707569,
+    "ast_hash": "5c728aa7342d7189410f010775073013",
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/camera/PreviewTransform.kt": {
-    "mtime": 1798726745.8657627,
-    "seen": 1798727443.5248287,
-    "ast_hash": "04242f2b22e3c829d76b0bd86b99a6cd",
+    "mtime": 1798728498.571561,
+    "seen": 1798728617.8707578,
+    "ast_hash": "e45cee118df97b25cf610376168a79db",
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/camera/VideoEncoder.kt": {
@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/ui/FramingOverlayView.kt": {
-    "mtime": 1798727190.2494864,
-    "seen": 1798727443.5248342,
-    "ast_hash": "e62ee25f3aa09cd345da3838563b96b4",
+    "mtime": 1798728498.5975611,
+    "seen": 1798728617.8707657,
+    "ast_hash": "11224ed6a874b77cb8b46193e7024323",
     "semantic_hash": ""
   },
   "android-app/app/src/main/java/com/fluxalas/mobilecamtoobs/ui/RulerSliderView.kt": {
@@ -78,15 +78,15 @@
     "semantic_hash": ""
   },
   "android-app/app/src/test/java/com/fluxalas/mobilecamtoobs/PowerPolicyTest.kt": {
-    "mtime": 1798726703.6165988,
-    "seen": 1798727443.5248356,
-    "ast_hash": "2c4ee501b62e461b490191ba2ff74f5e",
+    "mtime": 1798728452.0263805,
+    "seen": 1798728617.870767,
+    "ast_hash": "26fae51776ccc3451ef2bc4e3027a560",
     "semantic_hash": ""
   },
   "android-app/app/src/test/java/com/fluxalas/mobilecamtoobs/PreviewTransformTest.kt": {
-    "mtime": 1798726703.5845988,
-    "seen": 1798727443.5248363,
-    "ast_hash": "2c3d22d1cc6da3c108536ae780d7f698",
+    "mtime": 1798728452.0023804,
+    "seen": 1798728617.8707678,
+    "ast_hash": "bdb8ca06ef5aa24d3b975116aa56f975",
     "semantic_hash": ""
   },
   "android-app/app/src/test/java/com/fluxalas/mobilecamtoobs/StreamProtocolTest.kt": {
@@ -132,27 +132,27 @@
     "semantic_hash": ""
   },
   "obs-plugin/src/mobile-cam-source.c": {
-    "mtime": 1798727220.9626055,
-    "seen": 1798727443.5248418,
-    "ast_hash": "8e832244ef5d4ac4324a88db12f8a5fa",
+    "mtime": 1798728485.3185096,
+    "seen": 1798728617.870775,
+    "ast_hash": "d84a9f0cf26b43be2b0724b70b72cea6",
     "semantic_hash": ""
   },
   "obs-plugin/src/plugin-main.c": {
-    "mtime": 1798726732.512711,
-    "seen": 1798727443.5248425,
-    "ast_hash": "ca36fc696a562a0bf3638084f5f9a5c5",
+    "mtime": 1798728485.3545098,
+    "seen": 1798728617.8707757,
+    "ast_hash": "98b538019ade81ee4a34cab6d8cba524",
     "semantic_hash": ""
   },
   "obs-plugin/src/protocol.h": {
-    "mtime": 1798726732.3667104,
-    "seen": 1798727443.5248432,
-    "ast_hash": "e46ea31b757247f404b0cf389fd30eed",
+    "mtime": 1798728485.2825096,
+    "seen": 1798728617.8707767,
+    "ast_hash": "640da37e1c834232eb4525441e093899",
     "semantic_hash": ""
   },
   "obs-plugin/src/transport.c": {
-    "mtime": 1798727221.0026057,
-    "seen": 1798727443.524844,
-    "ast_hash": "4ad8685bc7402c1c70469ce7f5bf8017",
+    "mtime": 1798728485.2995095,
+    "seen": 1798728617.8707774,
+    "ast_hash": "9f0d507e1c6b368216cb50f3a44bb1ec",
     "semantic_hash": ""
   },
   "obs-plugin/src/transport.h": {
@@ -162,9 +162,9 @@
     "semantic_hash": ""
   },
   "obs-plugin/tests/test_protocol_and_decoder.c": {
-    "mtime": 1798726703.5495987,
-    "seen": 1798727443.5248456,
-    "ast_hash": "36790782e67fced283558b198fa47ab9",
+    "mtime": 1798728451.9883804,
+    "seen": 1798728617.870779,
+    "ast_hash": "29e52b5e39f768f6686916f21fd9841b",
     "semantic_hash": ""
   },
   "scripts/generate_app_icons.py": {
@@ -192,9 +192,9 @@
     "semantic_hash": ""
   },
   "protocol/PROTOCOL.md": {
-    "mtime": 1798726732.5377111,
-    "seen": 1798727443.5248492,
-    "ast_hash": "b419c14adb49bf91337c0b4194b8b9be",
+    "mtime": 1798728485.3835099,
+    "seen": 1798728617.8707836,
+    "ast_hash": "574e78c104b52b6f8f0fa5750e5c4233",
     "semantic_hash": ""
   },
   "android-app/app/src/main/res/mipmap-hdpi/ic_launcher.png": {

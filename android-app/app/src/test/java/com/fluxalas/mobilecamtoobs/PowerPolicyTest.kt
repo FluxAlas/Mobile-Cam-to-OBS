@@ -116,6 +116,24 @@ class PowerPolicyTest {
     }
 
     @Test
+    fun omittedLandscapeLockInConfigurePreservesPhoneSetting() {
+        val current = StreamProtocol.CameraConfig(landscapeLock = true)
+        val omitted = StreamProtocol.parseControlCommand(
+            """{"cmd":"configure","width":1920,"height":1080}""",
+            current
+        )
+        assertTrue(omitted is StreamProtocol.ControlCommand.Configure)
+        assertTrue((omitted as StreamProtocol.ControlCommand.Configure).config.landscapeLock)
+
+        val explicitFalse = StreamProtocol.parseControlCommand(
+            """{"cmd":"configure","landscape_lock":false}""",
+            current
+        )
+        assertTrue(explicitFalse is StreamProtocol.ControlCommand.Configure)
+        assertFalse((explicitFalse as StreamProtocol.ControlCommand.Configure).config.landscapeLock)
+    }
+
+    @Test
     fun audioPeakLevelComputesNormalizedPcm16() {
         assertEquals(0f, AudioStreamer.computePeakLevel(ByteArray(0), 0), 0.001f)
         assertEquals(0f, AudioStreamer.computePeakLevel(byteArrayOf(0), 1), 0.001f)

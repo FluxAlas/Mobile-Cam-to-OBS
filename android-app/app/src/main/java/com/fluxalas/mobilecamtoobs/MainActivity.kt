@@ -34,6 +34,7 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.ImageButton
@@ -43,7 +44,14 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.constraintlayout.widget.ConstraintLayout
+import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.fluxalas.mobilecamtoobs.camera.PreviewTransform
 import com.fluxalas.mobilecamtoobs.network.CameraForegroundService
 import com.fluxalas.mobilecamtoobs.network.LanDiscovery
@@ -80,12 +88,15 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         private const val HORIZON_EMA_ALPHA = 0.2f
     }
 
+    private lateinit var rootContainer: View
+    private lateinit var hudSafeArea: ConstraintLayout
     private lateinit var previewContainer: View
     private lateinit var previewView: TextureView
     private lateinit var framingOverlay: FramingOverlayView
     private lateinit var focusRing: View
     private lateinit var topScrim: View
-    private lateinit var topTelemetryBar: View
+    private lateinit var topTelemetryBar: ConstraintLayout
+    private lateinit var statusPill: View
     private lateinit var rightSideRail: View
     private lateinit var quickParamsBar: View
     private lateinit var wbChipRow: View
@@ -93,8 +104,11 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     private lateinit var sideSheetScrim: View
     private lateinit var sideSheet: View
     private lateinit var uiLockOverlay: View
+    private lateinit var btnUnlockUi: TextView
     private lateinit var blackoutOverlay: View
     private lateinit var tvBlackoutStatus: TextView
+    private var safeInsets: Insets = Insets.NONE
+    private var syncingSideSheet = false
 
     private lateinit var statusDotDrawable: GradientDrawable
     private lateinit var streamCoreDrawable: GradientDrawable
@@ -203,7 +217,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == Display.DEFAULT_DISPLAY) {
+            if (displayId == currentDisplayId()) {
                 onDisplayRotationChanged()
             }
         }
@@ -270,13 +284,20 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
         loadPrefs()
         cachedDisplayRotDeg = currentDisplayRotationDeg()
         applyOrientationPolicy()
         updateKeepScreenOn()
 
         bindViews()
+        setupWindowInsets()
+        applyResponsiveHudLayout()
         setupListeners()
         refreshHudState()
 
@@ -298,12 +319,15 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun bindViews() {
+        rootContainer = findViewById(R.id.rootContainer)
+        hudSafeArea = findViewById(R.id.hudSafeArea)
         previewContainer = findViewById(R.id.previewContainer)
         previewView = findViewById(R.id.previewView)
         framingOverlay = findViewById(R.id.framingOverlay)
         focusRing = findViewById(R.id.focusRing)
         topScrim = findViewById(R.id.topScrim)
         topTelemetryBar = findViewById(R.id.topTelemetryBar)
+        statusPill = findViewById(R.id.statusPill)
         rightSideRail = findViewById(R.id.rightSideRail)
         quickParamsBar = findViewById(R.id.quickParamsBar)
         wbChipRow = findViewById(R.id.wbChipRow)
@@ -311,6 +335,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         sideSheetScrim = findViewById(R.id.sideSheetScrim)
         sideSheet = findViewById(R.id.sideSheet)
         uiLockOverlay = findViewById(R.id.uiLockOverlay)
+        btnUnlockUi = findViewById(R.id.btnUnlockUi)
         blackoutOverlay = findViewById(R.id.blackoutOverlay)
         tvBlackoutStatus = findViewById(R.id.tvBlackoutStatus)
 
@@ -334,7 +359,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
         streamCoreDrawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 17f * resources.displayMetrics.density
+            cornerRadius = 15f * resources.displayMetrics.density
             setColor(colorPrimary)
         }
         findViewById<View>(R.id.streamActionCore).background = streamCoreDrawable
@@ -480,28 +505,19 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         }
 
         btnLandscapeLock.setOnClickListener {
-            config = config.copy(landscapeLock = !config.landscapeLock)
-            savePrefs()
-            applyOrientationPolicy()
-            service?.cameraController?.setLandscapeLock(config.landscapeLock)
+            setLandscapeLockEnabled(!config.landscapeLock, showToast = true)
             btnLandscapeLock.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            Toast.makeText(
-                this,
-                if (config.landscapeLock) "Landscape locked" else "Auto-rotate enabled",
-                Toast.LENGTH_SHORT
-            ).show()
-            refreshHudState()
         }
 
         btnUiLock.setOnClickListener {
             setUiLocked(true)
         }
-        findViewById<View>(R.id.btnUnlockUi).setOnLongClickListener {
+        btnUnlockUi.setOnLongClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             setUiLocked(false)
             true
         }
-        findViewById<View>(R.id.btnUnlockUi).setOnClickListener {
+        btnUnlockUi.setOnClickListener {
             Toast.makeText(this, R.string.hold_to_unlock, Toast.LENGTH_SHORT).show()
         }
 
@@ -663,6 +679,51 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
         sideSheet.findViewById<View>(R.id.btnCloseSheet).setOnClickListener { closeSideSheet() }
 
+        // Instant-apply switches so users never lose changes by dismissing the sheet without scrolling to Apply
+        sideSheet.findViewById<SwitchMaterial>(R.id.swLandscapeLock)
+            .setOnCheckedChangeListener { _, isChecked ->
+                if (!syncingSideSheet) {
+                    setLandscapeLockEnabled(isChecked, showToast = true)
+                }
+            }
+        sideSheet.findViewById<SwitchMaterial>(R.id.swGrid)
+            .setOnCheckedChangeListener { _, isChecked ->
+                if (!syncingSideSheet) {
+                    showGrid = isChecked
+                    framingOverlay.showGrid = showGrid
+                    savePrefs()
+                    refreshHudState()
+                }
+            }
+        sideSheet.findViewById<SwitchMaterial>(R.id.swHorizon)
+            .setOnCheckedChangeListener { _, isChecked ->
+                if (!syncingSideSheet) {
+                    showHorizon = isChecked
+                    framingOverlay.showHorizon = showHorizon
+                    savePrefs()
+                    updateHorizonSensorState()
+                }
+            }
+        sideSheet.findViewById<SwitchMaterial>(R.id.swMic)
+            .setOnCheckedChangeListener { _, isChecked ->
+                if (!syncingSideSheet) {
+                    config = config.copy(audio = isChecked).sanitized()
+                    savePrefs()
+                    if (!config.audio) framingOverlay.audioLevel = 0f
+                    service?.applyConfigFromUi(config)
+                    updateVuMeterState()
+                    refreshHudState()
+                }
+            }
+        sideSheet.findViewById<SwitchMaterial>(R.id.swKeepAwake)
+            .setOnCheckedChangeListener { _, isChecked ->
+                if (!syncingSideSheet) {
+                    keepScreenOn = isChecked
+                    savePrefs()
+                    updateKeepScreenOn()
+                }
+            }
+
         sideSheet.findViewById<View>(R.id.presetClass).setOnClickListener {
             applyPreset(1920, 1080, 25, "h264", 4500, "50hz")
             closeSideSheet()
@@ -723,6 +784,29 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         }
     }
 
+    private fun setLandscapeLockEnabled(enabled: Boolean, showToast: Boolean = false) {
+        config = config.copy(landscapeLock = enabled).sanitized()
+        savePrefs()
+        applyOrientationPolicy()
+        service?.cameraController?.setLandscapeLock(enabled)
+        service?.applyConfigFromUi(config)
+        val sw = sideSheet.findViewById<SwitchMaterial>(R.id.swLandscapeLock)
+        if (sw.isChecked != enabled) {
+            val prev = syncingSideSheet
+            syncingSideSheet = true
+            sw.isChecked = enabled
+            syncingSideSheet = prev
+        }
+        if (showToast) {
+            Toast.makeText(
+                this,
+                if (enabled) "Landscape locked" else "Auto-rotate enabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        refreshHudState()
+    }
+
     private fun applyPreset(w: Int, h: Int, fps: Int, codec: String, bitrate: Int, ab: String) {
         config = config.copy(
             width = w,
@@ -740,26 +824,31 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun syncSideSheetFromConfig() {
-        sideSheet.findViewById<Spinner>(R.id.spResolution)
-            .setSelection(RES_OPTIONS.indexOf("${config.width}x${config.height}").coerceAtLeast(0))
-        sideSheet.findViewById<Spinner>(R.id.spFps)
-            .setSelection(FPS_OPTIONS.indexOf(config.fps.toString()).coerceAtLeast(0))
-        sideSheet.findViewById<Spinner>(R.id.spCodec)
-            .setSelection(CODEC_OPTIONS.indexOf(config.codec).coerceAtLeast(0))
-        sideSheet.findViewById<Spinner>(R.id.spAntibanding)
-            .setSelection(AB_OPTIONS.indexOf(config.antibanding).coerceAtLeast(0))
-        sideSheet.findViewById<Spinner>(R.id.spWhiteBalance)
-            .setSelection(WB_OPTIONS.indexOf(config.wb).coerceAtLeast(0))
-        val p = ((config.bitrateKbps - BITRATE_MIN_KBPS) / BITRATE_STEP_KBPS).coerceIn(0, BITRATE_MAX_PROGRESS)
-        sideSheet.findViewById<SeekBar>(R.id.sbBitrate).progress = p
-        sideSheet.findViewById<TextView>(R.id.tvBitrateLabel).text =
-            "Bitrate: ${BITRATE_MIN_KBPS + p * BITRATE_STEP_KBPS} kbps"
-        sideSheet.findViewById<SwitchMaterial>(R.id.swLandscapeLock).isChecked = config.landscapeLock
-        sideSheet.findViewById<SwitchMaterial>(R.id.swGrid).isChecked = showGrid
-        sideSheet.findViewById<SwitchMaterial>(R.id.swHorizon).isChecked = showHorizon
-        sideSheet.findViewById<SwitchMaterial>(R.id.swMic).isChecked = config.audio
-        sideSheet.findViewById<SwitchMaterial>(R.id.swKeepAwake).isChecked = keepScreenOn
-        sideSheet.findViewById<EditText>(R.id.etPort).setText(listenPort.toString())
+        syncingSideSheet = true
+        try {
+            sideSheet.findViewById<Spinner>(R.id.spResolution)
+                .setSelection(RES_OPTIONS.indexOf("${config.width}x${config.height}").coerceAtLeast(0))
+            sideSheet.findViewById<Spinner>(R.id.spFps)
+                .setSelection(FPS_OPTIONS.indexOf(config.fps.toString()).coerceAtLeast(0))
+            sideSheet.findViewById<Spinner>(R.id.spCodec)
+                .setSelection(CODEC_OPTIONS.indexOf(config.codec).coerceAtLeast(0))
+            sideSheet.findViewById<Spinner>(R.id.spAntibanding)
+                .setSelection(AB_OPTIONS.indexOf(config.antibanding).coerceAtLeast(0))
+            sideSheet.findViewById<Spinner>(R.id.spWhiteBalance)
+                .setSelection(WB_OPTIONS.indexOf(config.wb).coerceAtLeast(0))
+            val p = ((config.bitrateKbps - BITRATE_MIN_KBPS) / BITRATE_STEP_KBPS).coerceIn(0, BITRATE_MAX_PROGRESS)
+            sideSheet.findViewById<SeekBar>(R.id.sbBitrate).progress = p
+            sideSheet.findViewById<TextView>(R.id.tvBitrateLabel).text =
+                "Bitrate: ${BITRATE_MIN_KBPS + p * BITRATE_STEP_KBPS} kbps"
+            sideSheet.findViewById<SwitchMaterial>(R.id.swLandscapeLock).isChecked = config.landscapeLock
+            sideSheet.findViewById<SwitchMaterial>(R.id.swGrid).isChecked = showGrid
+            sideSheet.findViewById<SwitchMaterial>(R.id.swHorizon).isChecked = showHorizon
+            sideSheet.findViewById<SwitchMaterial>(R.id.swMic).isChecked = config.audio
+            sideSheet.findViewById<SwitchMaterial>(R.id.swKeepAwake).isChecked = keepScreenOn
+            sideSheet.findViewById<EditText>(R.id.etPort).setText(listenPort.toString())
+        } finally {
+            syncingSideSheet = false
+        }
     }
 
     private fun openSideSheet() {
@@ -798,12 +887,150 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         updateVuMeterState()
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun setupWindowInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            safeInsets = insets
+            hudSafeArea.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            framingOverlay.safeLeftInsetPx = insets.left
+            sideSheet.setPadding(
+                dp(16),
+                dp(14) + insets.top,
+                dp(16) + insets.right,
+                dp(18) + insets.bottom
+            )
+            (btnUnlockUi.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = dp(14) + insets.top
+                lp.marginEnd = dp(14) + insets.right
+                btnUnlockUi.layoutParams = lp
+            }
+            applyResponsiveHudLayout()
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
+    }
+
+    private fun applyResponsiveHudLayout() {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+        // 1. Reposition top-level HUD blocks inside hudSafeArea so overlap is structurally impossible
+        ConstraintSet().apply {
+            clone(hudSafeArea)
+            clear(R.id.rightSideRail)
+            clear(R.id.topTelemetryBar)
+            clear(R.id.quickParamsBar)
+            clear(R.id.rulerSlider)
+
+            constrainWidth(R.id.rightSideRail, dp(64))
+            constrainHeight(R.id.rightSideRail, ConstraintSet.WRAP_CONTENT)
+            constrainedHeight(R.id.rightSideRail, true)
+
+            constrainWidth(R.id.topTelemetryBar, ConstraintSet.MATCH_CONSTRAINT)
+            constrainHeight(R.id.topTelemetryBar, ConstraintSet.WRAP_CONTENT)
+
+            constrainWidth(R.id.quickParamsBar, ConstraintSet.WRAP_CONTENT)
+            constrainHeight(R.id.quickParamsBar, ConstraintSet.WRAP_CONTENT)
+            constrainedWidth(R.id.quickParamsBar, true)
+
+            constrainWidth(R.id.rulerSlider, dp(54))
+            constrainHeight(R.id.rulerSlider, ConstraintSet.MATCH_CONSTRAINT)
+            constrainMaxHeight(R.id.rulerSlider, dp(210))
+
+            if (isLandscape) {
+                connect(R.id.rightSideRail, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP, dp(6))
+                connect(R.id.rightSideRail, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(6))
+                connect(R.id.rightSideRail, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(10))
+
+                connect(R.id.topTelemetryBar, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(12))
+                connect(R.id.topTelemetryBar, ConstraintSet.END, R.id.rightSideRail, ConstraintSet.START, dp(10))
+                connect(R.id.topTelemetryBar, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP, dp(8))
+
+                connect(R.id.quickParamsBar, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(14))
+                connect(R.id.quickParamsBar, ConstraintSet.END, R.id.rightSideRail, ConstraintSet.START, dp(10))
+                connect(R.id.quickParamsBar, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(10))
+                setHorizontalBias(R.id.quickParamsBar, 0f)
+            } else {
+                connect(R.id.topTelemetryBar, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(12))
+                connect(R.id.topTelemetryBar, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(12))
+                connect(R.id.topTelemetryBar, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP, dp(8))
+
+                connect(R.id.rightSideRail, ConstraintSet.TOP, R.id.topTelemetryBar, ConstraintSet.BOTTOM, dp(8))
+                connect(R.id.rightSideRail, ConstraintSet.BOTTOM, R.id.quickParamsBar, ConstraintSet.TOP, dp(8))
+                connect(R.id.rightSideRail, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(12))
+
+                connect(R.id.quickParamsBar, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(12))
+                connect(R.id.quickParamsBar, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(12))
+                connect(R.id.quickParamsBar, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(12))
+                setHorizontalBias(R.id.quickParamsBar, 0f)
+            }
+
+            connect(R.id.rulerSlider, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(24))
+            connect(R.id.rulerSlider, ConstraintSet.TOP, R.id.topTelemetryBar, ConstraintSet.BOTTOM, dp(8))
+            connect(R.id.rulerSlider, ConstraintSet.BOTTOM, R.id.quickParamsBar, ConstraintSet.TOP, dp(8))
+
+            applyTo(hudSafeArea)
+        }
+
+        // 2. Reflow topTelemetryBar: single row in landscape, stacked 2-row in portrait so lock buttons never clip
+        ConstraintSet().apply {
+            clone(topTelemetryBar)
+            clear(R.id.btnUiLock)
+            clear(R.id.btnLandscapeLock)
+            clear(R.id.statusPill)
+            clear(R.id.tvTelemetry)
+
+            constrainWidth(R.id.btnUiLock, dp(38))
+            constrainHeight(R.id.btnUiLock, dp(38))
+            constrainWidth(R.id.btnLandscapeLock, dp(38))
+            constrainHeight(R.id.btnLandscapeLock, dp(38))
+
+            constrainWidth(R.id.statusPill, ConstraintSet.WRAP_CONTENT)
+            constrainHeight(R.id.statusPill, dp(34))
+            constrainedWidth(R.id.statusPill, true)
+
+            constrainWidth(R.id.tvTelemetry, ConstraintSet.WRAP_CONTENT)
+            constrainHeight(R.id.tvTelemetry, dp(34))
+            constrainedWidth(R.id.tvTelemetry, true)
+
+            connect(R.id.btnUiLock, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            connect(R.id.btnUiLock, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+
+            connect(R.id.btnLandscapeLock, ConstraintSet.END, R.id.btnUiLock, ConstraintSet.START, dp(6))
+            connect(R.id.btnLandscapeLock, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+
+            connect(R.id.statusPill, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            connect(R.id.statusPill, ConstraintSet.TOP, R.id.btnUiLock, ConstraintSet.TOP)
+            connect(R.id.statusPill, ConstraintSet.BOTTOM, R.id.btnUiLock, ConstraintSet.BOTTOM)
+            setHorizontalBias(R.id.statusPill, 0f)
+
+            if (isLandscape) {
+                connect(R.id.statusPill, ConstraintSet.END, R.id.tvTelemetry, ConstraintSet.START, dp(8))
+                connect(R.id.tvTelemetry, ConstraintSet.START, R.id.statusPill, ConstraintSet.END, dp(8))
+                connect(R.id.tvTelemetry, ConstraintSet.END, R.id.btnLandscapeLock, ConstraintSet.START, dp(6))
+                connect(R.id.tvTelemetry, ConstraintSet.TOP, R.id.btnLandscapeLock, ConstraintSet.TOP)
+                connect(R.id.tvTelemetry, ConstraintSet.BOTTOM, R.id.btnLandscapeLock, ConstraintSet.BOTTOM)
+                setHorizontalBias(R.id.tvTelemetry, 1f)
+            } else {
+                connect(R.id.statusPill, ConstraintSet.END, R.id.btnLandscapeLock, ConstraintSet.START, dp(6))
+                connect(R.id.tvTelemetry, ConstraintSet.TOP, R.id.btnUiLock, ConstraintSet.BOTTOM, dp(6))
+                connect(R.id.tvTelemetry, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+                connect(R.id.tvTelemetry, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+                setHorizontalBias(R.id.tvTelemetry, 0f)
+            }
+
+            applyTo(topTelemetryBar)
+        }
+    }
+
     private fun applyOrientationPolicy() {
-        if (isBlackout) return
         val desired = if (config.landscapeLock) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
         if (requestedOrientation != desired) {
             requestedOrientation = desired
@@ -833,6 +1060,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     override fun onStart() {
         super.onStart()
         isStarted = true
+        applyOrientationPolicy()
         displayManager.registerDisplayListener(displayListener, mainHandler)
         onDisplayRotationChanged()
         if (isBlackout) {
@@ -869,6 +1097,10 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (config.landscapeLock && newConfig.orientation == Configuration.ORIENTATION_PORTRAIT) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        applyResponsiveHudLayout()
         onDisplayRotationChanged()
     }
 
@@ -952,6 +1184,18 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun currentDisplayId(): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.displayId ?: Display.DEFAULT_DISPLAY
+            } else {
+                Display.DEFAULT_DISPLAY
+            }
+        } catch (_: Exception) {
+            Display.DEFAULT_DISPLAY
+        }
+    }
 
     private fun currentDisplayRotationDeg(): Int {
         val rot = try {
@@ -1119,15 +1363,15 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             lastAppliedCoreState = coreState
             when (coreState) {
                 2 -> {
-                    streamCoreDrawable.cornerRadius = 8f * density
+                    streamCoreDrawable.cornerRadius = 7f * density
                     streamCoreDrawable.setColor(colorAlert)
                 }
                 1 -> {
-                    streamCoreDrawable.cornerRadius = 10f * density
+                    streamCoreDrawable.cornerRadius = 9f * density
                     streamCoreDrawable.setColor(colorStandby)
                 }
                 else -> {
-                    streamCoreDrawable.cornerRadius = 17f * density
+                    streamCoreDrawable.cornerRadius = 15f * density
                     streamCoreDrawable.setColor(colorPrimary)
                 }
             }

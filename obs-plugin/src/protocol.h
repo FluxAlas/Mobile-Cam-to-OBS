@@ -47,6 +47,10 @@ typedef struct mcam_header {
 	uint64_t pts_us;
 } mcam_header_t;
 
+#define MCAM_LANDSCAPE_FOLLOW_PHONE 0
+#define MCAM_LANDSCAPE_LOCK         1
+#define MCAM_LANDSCAPE_UNLOCK       2
+
 typedef struct mcam_config {
 	char   camera[64];
 	int    width;
@@ -66,7 +70,7 @@ typedef struct mcam_config {
 	bool   torch;
 	int    rotation;       /* 0, 90, 180, 270 */
 	bool   mirror;
-	bool   landscape_lock;
+	int    landscape_lock_mode; /* 0=follow phone (omit key), 1=force landscape, 2=auto-rotate */
 } mcam_config_t;
 
 static inline void mcam_pack_header(const mcam_header_t *hdr, uint8_t out[MCAM_HEADER_SIZE])

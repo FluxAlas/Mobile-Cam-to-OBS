@@ -106,6 +106,14 @@ class FramingOverlayView @JvmOverloads constructor(
             }
         }
 
+    var safeLeftInsetPx: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                if (showVuMeter && isShown) invalidate()
+            }
+        }
+
     var audioLevel: Float = 0f
         set(value) {
             val clamped = value.coerceIn(0f, 1f)
@@ -154,7 +162,7 @@ class FramingOverlayView @JvmOverloads constructor(
         // 3. Thin left-edge Audio VU Meter
         if (showVuMeter) {
             val barW = 5f * density
-            val left = 12f * density
+            val left = safeLeftInsetPx + 12f * density
             val top = h * 0.24f
             val bottom = h * 0.76f
             val radius = barW / 2f

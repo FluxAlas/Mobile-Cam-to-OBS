@@ -8,6 +8,7 @@
 #include <obs-module.h>
 #include <util/platform.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -91,6 +92,29 @@ static void sleep_interruptible(const struct mcam_source *s, int ms)
 		nanosleep(&ts, NULL);
 		elapsed += step;
 	}
+}
+
+static bool mcam_config_equal(const mcam_config_t *a, const mcam_config_t *b)
+{
+	return strcmp(a->camera, b->camera) == 0 &&
+	       a->width == b->width &&
+	       a->height == b->height &&
+	       a->fps == b->fps &&
+	       a->bitrate_kbps == b->bitrate_kbps &&
+	       strcmp(a->codec, b->codec) == 0 &&
+	       a->audio == b->audio &&
+	       a->audio_rate == b->audio_rate &&
+	       a->audio_channels == b->audio_channels &&
+	       strcmp(a->antibanding, b->antibanding) == 0 &&
+	       a->ae_lock == b->ae_lock &&
+	       a->af_lock == b->af_lock &&
+	       a->ev == b->ev &&
+	       strcmp(a->wb, b->wb) == 0 &&
+	       fabs(a->zoom - b->zoom) < 1e-6 &&
+	       a->torch == b->torch &&
+	       a->rotation == b->rotation &&
+	       a->mirror == b->mirror &&
+	       a->landscape_lock_mode == b->landscape_lock_mode;
 }
 
 static bool send_config_command(int fd, const mcam_config_t *cfg)
@@ -583,7 +607,14 @@ static void apply_settings(struct mcam_source *s, obs_data_t *settings)
 	ncfg.torch = obs_data_get_bool(settings, "torch");
 	ncfg.rotation = (int)obs_data_get_int(settings, "rotation");
 	ncfg.mirror = obs_data_get_bool(settings, "mirror");
-	ncfg.landscape_lock = obs_data_get_bool(settings, "landscape_lock");
+	int lm = (int)obs_data_get_int(settings, "landscape_lock_mode");
+	if (!obs_data_has_user_value(settings, "landscape_lock_mode") &&
+	    obs_data_get_bool(settings, "landscape_lock")) {
+		lm = MCAM_LANDSCAPE_LOCK;
+	}
+	if (lm < MCAM_LANDSCAPE_FOLLOW_PHONE || lm > MCAM_LANDSCAPE_UNLOCK)
+		lm = MCAM_LANDSCAPE_FOLLOW_PHONE;
+	ncfg.landscape_lock_mode = lm;
 
 	bool reconnect_needed = false;
 	pthread_mutex_lock(&s->lock);
@@ -603,7 +634,7 @@ static void apply_settings(struct mcam_source *s, obs_data_t *settings)
 	s->color_range_mode = (int)obs_data_get_int(settings, "color_range");
 	s->user_active = obs_data_get_bool(settings, "active");
 
-	if (memcmp(&s->cfg, &ncfg, sizeof(ncfg)) != 0) {
+	if (!mcam_config_equal(&s->cfg, &ncfg)) {
 		s->cfg = ncfg;
 		s->pending_config = true;
 	}
@@ -680,7 +711,7 @@ static void mcam_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate_kbps", 4500);
 	obs_data_set_default_int(settings, "rotation", 0);
 	obs_data_set_default_bool(settings, "mirror", false);
-	obs_data_set_default_bool(settings, "landscape_lock", false);
+	obs_data_set_default_int(settings, "landscape_lock_mode", MCAM_LANDSCAPE_FOLLOW_PHONE);
 	obs_data_set_default_int(settings, "color_range", 0);
 
 	obs_data_set_default_string(settings, "antibanding", "50hz");
@@ -895,7 +926,12 @@ static obs_properties_t *mcam_get_properties(void *data)
 	obs_property_list_add_int(p_rot, "270°", 270);
 
 	obs_properties_add_bool(props, "mirror", obs_module_text("Mirror"));
-	obs_properties_add_bool(props, "landscape_lock", obs_module_text("LandscapeLock"));
+	obs_property_t *p_lm = obs_properties_add_list(
+		props, "landscape_lock_mode", obs_module_text("LandscapeMode"),
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p_lm, obs_module_text("LandscapeFollowPhone"), MCAM_LANDSCAPE_FOLLOW_PHONE);
+	obs_property_list_add_int(p_lm, obs_module_text("LandscapeForce"), MCAM_LANDSCAPE_LOCK);
+	obs_property_list_add_int(p_lm, obs_module_text("LandscapeAutoRotate"), MCAM_LANDSCAPE_UNLOCK);
 
 	obs_property_t *p_range = obs_properties_add_list(
 		props, "color_range", obs_module_text("ColorRange"),
