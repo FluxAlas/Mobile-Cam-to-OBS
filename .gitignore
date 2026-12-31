@@ -1,0 +1,31 @@
+# C / OBS plugin build artifacts
+*.o
+*.so
+*.a
+obs-plugin/build/
+obs-plugin/tests/test_protocol_and_decoder
+
+# Android / Gradle build artifacts & secrets
+android-app/local.properties
+android-app/.gradle/
+android-app/app/build/
+android-app/build/
+android-app/*.jks
+android-app/*.keystore
+android-app/keystore.properties
+*.apk
+*.aab
+
+# Release archives
+dist/
+
+# Graphify temporary cache/sidecars (keep graph.json / GRAPH_REPORT.md / HTML optional)
+graphify-out/.graphify_*
+graphify-out/cache/
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/
