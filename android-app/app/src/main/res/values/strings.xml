@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Mobile Cam to OBS</string>
-    <string name="start_server">Start Server</string>
-    <string name="stop_server">Stop Server</string>
-    <string name="status_idle">Idle — tap Start Server</string>
-    <string name="status_waiting">Waiting for OBS</string>
-    <string name="status_connected">Connected to OBS</string>
-    <string name="blackout_hint">Screen dimmed to save battery\nDouble-tap anywhere to wake</string>
+    <string name="start_server">Start</string>
+    <string name="stop_server">Stop</string>
+    <string name="status_idle">IDLE</string>
+    <string name="status_waiting">WAITING</string>
+    <string name="status_connected">LIVE</string>
+    <string name="hold_to_stop">Hold to stop stream</string>
+    <string name="hold_to_unlock">Hold to unlock UI</string>
+    <string name="blackout_hint">OLED stealth mode · Double-tap to wake</string>
 </resources>

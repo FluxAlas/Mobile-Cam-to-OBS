@@ -74,7 +74,8 @@ Every message starts with a **20-byte Big-Endian header**, followed by `payload_
   "zoom": 1.0,
   "torch": false,
   "rotation": 0,
-  "mirror": false
+  "mirror": false,
+  "landscape_lock": false
 }
 ```
 

@@ -78,6 +78,23 @@ object PreviewTransform {
     }
 
     /**
+     * Resolve effective display rotation respecting landscapeLock.
+     * When locked, updates smoothly between 90° and 270° landscape orientations
+     * and ignores portrait tilts (0° / 180°), keeping lastLandscapeRotDeg (default 90°).
+     */
+    fun resolveEffectiveDisplayRotation(
+        currentDisplayRotDeg: Int,
+        lastLandscapeRotDeg: Int,
+        landscapeLock: Boolean
+    ): Int {
+        val normCur = ((currentDisplayRotDeg % 360) + 360) % 360
+        if (!landscapeLock) return normCur
+        if (normCur == 90 || normCur == 270) return normCur
+        val normLast = ((lastLandscapeRotDeg % 360) + 360) % 360
+        return if (normLast == 90 || normLast == 270) normLast else 90
+    }
+
+    /**
      * Clockwise rotation (0, 90, 180, or 270) needed on the OBS host to render
      * the raw physical MediaCodec/ImageReader sensor buffer upright.
      */

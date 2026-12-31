@@ -69,6 +69,7 @@ static void test_protocol_roundtrip(void)
 	snprintf(cfg.antibanding, sizeof(cfg.antibanding), "50hz");
 	snprintf(cfg.wb, sizeof(cfg.wb), "auto");
 	cfg.zoom = 1.5;
+	cfg.landscape_lock = true;
 
 	char json[1024];
 	int n = mcam_format_config_json(&cfg, json, sizeof(json));
@@ -78,6 +79,7 @@ static void test_protocol_roundtrip(void)
 	assert(mcam_json_get_string(json, "cmd", cmd, sizeof(cmd)));
 	assert(strcmp(cmd, "configure") == 0);
 	assert(mcam_json_get_int(json, "width", &w) && w == 1920);
+	assert(strstr(json, "\"landscape_lock\":true") != NULL);
 	printf("[PASS] protocol round-trip, rotation flags, rejection, and JSON helpers\n");
 }
 

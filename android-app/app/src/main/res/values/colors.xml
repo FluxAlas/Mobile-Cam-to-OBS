@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_midnight">#090F1B</color>
-    <color name="surface_panel">#CC121B2C</color>
-    <color name="surface_solid">#152036</color>
-    <color name="surface_stroke">#336B88B4</color>
-    <color name="accent_steel">#4D79B3</color>
+    <!-- Hybrid Cinema Glass HUD design tokens (from docs/UI_REDESIGN_RESEARCH.md) -->
+    <color name="bg_canvas">#090F1B</color>
+    <color name="bg_midnight">#070F1C</color>
+    <color name="bg_oled_black">#000000</color>
+    <color name="surface_glass">#B8101A2C</color>
+    <color name="surface_side_sheet">#D90E1728</color>
+    <color name="surface_chip">#29FFFFFF</color>
+    <color name="surface_chip_active">#4D4D79B3</color>
+    <color name="stroke_hairline">#26FFFFFF</color>
+    <color name="accent_primary">#4D79B3</color>
+    <color name="accent_standby">#C2AE78</color>
     <color name="accent_live">#2F9E66</color>
-    <color name="accent_wait">#C2AE78</color>
-    <color name="accent_stop">#C94A4A</color>
-    <color name="text_primary">#E8EEF6</color>
-    <color name="text_secondary">#9FB0C7</color>
+    <color name="accent_alert">#D9534F</color>
+    <color name="text_primary">#EDF2F8</color>
+    <color name="text_muted">#9FB0C7</color>
 </resources>

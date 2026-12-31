@@ -95,13 +95,33 @@ class CameraController(
     var displayRotationDeg: Int = 90
 
     @Volatile
+    var lastLandscapeRotDeg: Int = 90
+
+    @Volatile
+    private var landscapeLock: Boolean = false
+
+    @Volatile
     private var bitrateFactor: Float = 1.0f
 
     @Volatile
     private var maxFpsOverride: Int = 60
 
+    @Volatile
+    private var openGeneration: Int = 0
+
+    @Volatile
+    private var sessionGeneration: Int = 0
+
+    private val rotLock = Any()
+    private var rotSensorOri: Int = 90
+    private var rotDispDeg: Int = 90
+    private var rotLastLandscapeDeg: Int = 90
+    private var rotIsFront: Boolean = false
+    private var rotLandscapeLock: Boolean = false
+
     private var isRunning = false
     private var isStreaming = false
+    private var activeEncoderFps = 30
     private val afRestoreRunnable = Runnable { applyLiveControls() }
 
     private fun effectiveBitrateKbps(cfg: StreamProtocol.CameraConfig): Int =
@@ -111,10 +131,23 @@ class CameraController(
         minOf(cfg.fps, maxFpsOverride)
 
     private fun currentRotFlags(): Int {
+        val effRot: Int
+        val sOri: Int
+        val front: Boolean
+        synchronized(rotLock) {
+            val lock = rotLandscapeLock || currentConfig.landscapeLock
+            effRot = PreviewTransform.resolveEffectiveDisplayRotation(
+                currentDisplayRotDeg = rotDispDeg,
+                lastLandscapeRotDeg = rotLastLandscapeDeg,
+                landscapeLock = lock
+            )
+            sOri = rotSensorOri
+            front = rotIsFront
+        }
         val rotCw = PreviewTransform.computeStreamRotationCw(
-            sensorOrientation = sensorOrientation,
-            displayRotationDeg = displayRotationDeg,
-            isFront = isFrontCamera
+            sensorOrientation = sOri,
+            displayRotationDeg = effRot,
+            isFront = front
         )
         return StreamProtocol.encodeRotationFlags(rotCw)
     }
@@ -166,26 +199,117 @@ class CameraController(
             val prevFps = effectiveFps(currentConfig)
             bitrateFactor = newBitrateFactor.coerceIn(0.4f, 1.0f)
             maxFpsOverride = newMaxFps.coerceIn(15, 60)
+            val newFps = effectiveFps(currentConfig)
+            // If a 60fps encoder drops below 60 due to thermal throttling, rebuild encoder
+            // so KEY_LOW_LATENCY / KEY_OPERATING_RATE VPU clock pins are released.
+            if (isRunning && isStreaming && activeEncoderFps >= 60 && newFps < 60 && videoEncoder != null) {
+                recreateSession()
+                return@post
+            }
             videoEncoder?.updateBitrate(effectiveBitrateKbps(currentConfig))
-            if (isRunning && effectiveFps(currentConfig) != prevFps) {
+            if (isRunning && newFps != prevFps) {
                 applyLiveControls()
             }
         }
     }
 
     fun setDisplayRotation(rotDeg: Int) {
-        displayRotationDeg = ((rotDeg % 360) + 360) % 360
+        val norm = ((rotDeg % 360) + 360) % 360
+        displayRotationDeg = norm
+        synchronized(rotLock) {
+            rotDispDeg = norm
+            if (norm == 90 || norm == 270) {
+                lastLandscapeRotDeg = norm
+                rotLastLandscapeDeg = norm
+            }
+        }
+    }
+
+    fun setLandscapeLock(locked: Boolean) {
+        landscapeLock = locked
+        synchronized(rotLock) {
+            rotLandscapeLock = locked
+        }
     }
 
     fun attachPreview(surfaceTexture: SurfaceTexture?) {
         startThread()
         bgHandler?.post {
-            if (previewTexture === surfaceTexture) return@post
+            if (previewTexture === surfaceTexture) {
+                if (surfaceTexture != null && isRunning && cameraDevice == null) {
+                    openCameraInternal(currentConfig.camera)
+                }
+                return@post
+            }
             previewTexture = surfaceTexture
             if (!isRunning) return@post
             if (previewTexture == null && !isStreaming) {
-                // Neither preview nor streaming active -> close camera completely
                 closeCameraInternal()
+            } else if (previewTexture != null && cameraDevice == null) {
+                // Reopen camera when waking from blackout/background in WAITING or IDLE state
+                openCameraInternal(currentConfig.camera)
+            } else {
+                recreateSession()
+            }
+        }
+    }
+
+    /**
+     * Bounded synchronous detach called from TextureView.onSurfaceTextureDestroyed
+     * so Android never abandons the SurfaceTexture while Camera2 is still configuring it.
+     */
+    fun detachPreviewSync(surfaceTexture: SurfaceTexture) {
+        val h = bgHandler ?: run {
+            if (previewTexture === surfaceTexture) previewTexture = null
+            return
+        }
+        if (android.os.Looper.myLooper() == h.looper) {
+            if (previewTexture === surfaceTexture) {
+                previewTexture = null
+                if (!isStreaming) closeCameraInternal() else recreateSession()
+            }
+            return
+        }
+        val lock = Object()
+        var done = false
+        val posted = h.post {
+            try {
+                if (previewTexture === surfaceTexture) {
+                    previewTexture = null
+                    if (isRunning) {
+                        if (!isStreaming) closeCameraInternal() else recreateSession()
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    done = true
+                    lock.notifyAll()
+                }
+            }
+        }
+        if (!posted) return
+        synchronized(lock) {
+            val end = System.currentTimeMillis() + 500
+            while (!done && System.currentTimeMillis() < end) {
+                try {
+                    lock.wait(100)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    fun ensurePreviewActive(surfaceTexture: SurfaceTexture?, config: StreamProtocol.CameraConfig) {
+        startThread()
+        bgHandler?.post {
+            previewTexture = surfaceTexture
+            currentConfig = config
+            setLandscapeLock(config.landscapeLock)
+            if (surfaceTexture == null) return@post
+            isRunning = true
+            if (cameraDevice == null) {
+                openCameraInternal(config.camera)
             } else {
                 recreateSession()
             }
@@ -225,6 +349,7 @@ class CameraController(
         bgHandler?.post {
             val prev = currentConfig
             currentConfig = config
+            setLandscapeLock(config.landscapeLock)
             if (!isRunning) return@post
 
             when {
@@ -309,16 +434,22 @@ class CameraController(
 
                     val cx = (visLeft + sx * visW).toInt()
                     val cy = (visTop + sy * visH).toInt()
-                    val rw = (visW / 6f).toInt().coerceAtLeast(1)
-                    val rh = (visH / 6f).toInt().coerceAtLeast(1)
-                    val left = (cx - rw / 2).coerceIn(0, activeRect.width() - rw)
-                    val top = (cy - rh / 2).coerceIn(0, activeRect.height() - rh)
+                    val rw = (visW / 6f).toInt().coerceAtLeast(1).coerceAtMost(activeRect.width())
+                    val rh = (visH / 6f).toInt().coerceAtLeast(1).coerceAtMost(activeRect.height())
+                    val left = (cx - rw / 2).coerceIn(activeRect.left, (activeRect.right - rw).coerceAtLeast(activeRect.left))
+                    val top = (cy - rh / 2).coerceIn(activeRect.top, (activeRect.bottom - rh).coerceAtLeast(activeRect.top))
                     val mr = MeteringRectangle(Rect(left, top, left + rw, top + rh), MeteringRectangle.METERING_WEIGHT_MAX)
                     builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr))
-                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr))
+                    val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                    if (maxAe > 0) {
+                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr))
+                    }
                 }
                 bgHandler?.removeCallbacks(afRestoreRunnable)
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                val availAf = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                if (availAf != null && availAf.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                }
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
                 session.capture(builder.build(), null, bgHandler)
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
@@ -412,10 +543,15 @@ class CameraController(
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             isFrontCamera = chars.get(CameraCharacteristics.LENS_FACING) ==
                 CameraCharacteristics.LENS_FACING_FRONT
+            synchronized(rotLock) {
+                rotSensorOri = sensorOrientation
+                rotIsFront = isFrontCamera
+            }
+            val gen = ++openGeneration
 
             cameraManager.openCamera(activeCameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    if (!isRunning) {
+                    if (!isRunning || gen != openGeneration) {
                         try {
                             camera.close()
                         } catch (_: Exception) {
@@ -427,26 +563,32 @@ class CameraController(
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    try {
-                        closeCameraInternal()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        camera.close()
-                    } catch (_: Exception) {
+                    if (camera === cameraDevice) {
+                        try {
+                            closeCameraInternal()
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        try {
+                            camera.close()
+                        } catch (_: Exception) {
+                        }
                     }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    try {
-                        closeCameraInternal()
-                    } catch (_: Exception) {
+                    if (camera === cameraDevice) {
+                        try {
+                            closeCameraInternal()
+                        } catch (_: Exception) {
+                        }
+                        onError("Camera error code $error")
+                    } else {
+                        try {
+                            camera.close()
+                        } catch (_: Exception) {
+                        }
                     }
-                    try {
-                        camera.close()
-                    } catch (_: Exception) {
-                    }
-                    onError("Camera error code $error")
                 }
             }, bgHandler)
         } catch (e: Exception) {
@@ -456,6 +598,7 @@ class CameraController(
     }
 
     private fun closeSessionAndEncoders() {
+        sessionGeneration++
         bgHandler?.removeCallbacks(afRestoreRunnable)
         try {
             captureSession?.close()
@@ -481,6 +624,7 @@ class CameraController(
     }
 
     private fun closeCameraInternal() {
+        openGeneration++
         closeSessionAndEncoders()
         try {
             cameraDevice?.close()
@@ -494,15 +638,23 @@ class CameraController(
             closeCameraInternal()
             return
         }
+        if (android.os.Looper.myLooper() == h.looper) {
+            closeCameraInternal()
+            return
+        }
         val lock = Object()
         var done = false
-        h.post {
-            closeCameraInternal()
-            synchronized(lock) {
-                done = true
-                lock.notifyAll()
+        val posted = h.post {
+            try {
+                closeCameraInternal()
+            } finally {
+                synchronized(lock) {
+                    done = true
+                    lock.notifyAll()
+                }
             }
         }
+        if (!posted) return
         synchronized(lock) {
             val end = System.currentTimeMillis() + 1500
             while (!done && System.currentTimeMillis() < end) {
@@ -578,10 +730,11 @@ class CameraController(
                     surfaces.add(reader.surface)
                     targetSurfaces.add(reader.surface)
                 } else {
+                    val encFps = effectiveFps(cfg)
                     val enc = VideoEncoder(
                         width = streamSize.width,
                         height = streamSize.height,
-                        fps = effectiveFps(cfg),
+                        fps = encFps,
                         bitrateKbps = effectiveBitrateKbps(cfg),
                         codecName = cfg.codec,
                         onFrame = { pktType, flags, ptsUs, data ->
@@ -589,6 +742,7 @@ class CameraController(
                         }
                     )
                     if (enc.start()) {
+                        activeEncoderFps = encFps
                         videoEncoder = enc
                         enc.inputSurface?.let { es ->
                             surfaces.add(es)
@@ -607,9 +761,10 @@ class CameraController(
             targetSurfaces.forEach { builder.addTarget(it) }
             previewRequestBuilder = builder
 
+            val sessGen = ++sessionGeneration
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (!isRunning || cameraDevice == null) {
+                    if (!isRunning || cameraDevice == null || sessGen != sessionGeneration || session.device !== cameraDevice) {
                         try {
                             session.close()
                         } catch (_: Exception) {

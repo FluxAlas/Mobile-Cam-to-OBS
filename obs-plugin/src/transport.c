@@ -308,13 +308,21 @@ static bool spawn_adb_start_server(void)
 			_exit(127);
 		} else if (pid > 0) {
 			int wstatus = 0;
+			bool exited = false;
 			uint64_t deadline = mcam_now_ms() + 4000;
 			while (mcam_now_ms() < deadline) {
 				pid_t w = waitpid(pid, &wstatus, WNOHANG);
-				if (w == pid)
+				if (w == pid) {
+					exited = true;
 					break;
+				}
 				struct timespec sl = { .tv_sec = 0, .tv_nsec = 50000000L };
 				nanosleep(&sl, NULL);
+			}
+			if (!exited) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &wstatus, 0);
+				continue;
 			}
 			if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0)
 				return true;
@@ -542,7 +550,7 @@ int mcam_format_config_json(const mcam_config_t *cfg, char *out, size_t out_size
 		"\"audio\":%s,\"audio_rate\":%d,\"audio_channels\":%d,"
 		"\"antibanding\":\"%s\",\"ae_lock\":%s,\"af_lock\":%s,"
 		"\"ev\":%d,\"wb\":\"%s\",\"zoom\":%.2f,\"torch\":%s,"
-		"\"rotation\":%d,\"mirror\":%s}",
+		"\"rotation\":%d,\"mirror\":%s,\"landscape_lock\":%s}",
 		cam_esc, cfg->width, cfg->height, cfg->fps, cfg->bitrate_kbps,
 		codec_esc,
 		cfg->audio ? "true" : "false",
@@ -554,7 +562,8 @@ int mcam_format_config_json(const mcam_config_t *cfg, char *out, size_t out_size
 		cfg->ev, wb_esc, cfg->zoom >= 1.0 ? cfg->zoom : 1.0,
 		cfg->torch ? "true" : "false",
 		cfg->rotation,
-		cfg->mirror ? "true" : "false");
+		cfg->mirror ? "true" : "false",
+		cfg->landscape_lock ? "true" : "false");
 }
 
 /* ---------- Wi-Fi UDP discovery ---------- */

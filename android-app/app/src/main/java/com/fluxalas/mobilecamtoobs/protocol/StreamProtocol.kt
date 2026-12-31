@@ -75,7 +75,8 @@ object StreamProtocol {
         val zoom: Float = 1.0f,
         val torch: Boolean = false,
         val rotation: Int = 0,
-        val mirror: Boolean = false
+        val mirror: Boolean = false,
+        val landscapeLock: Boolean = false
     ) {
         fun sanitized(): CameraConfig {
             return copy(
@@ -205,11 +206,12 @@ object StreamProtocol {
                     afLock = obj.optBoolean("af_lock", current.afLock),
                     ev = obj.optInt("ev", current.ev).coerceIn(-12, 12),
                     wb = obj.optString("wb", current.wb).lowercase(),
-                    zoom = obj.optDouble("zoom", current.zoom.toDouble()).toFloat().coerceIn(1.0f, 5.0f),
+                    zoom = obj.optDouble("zoom", current.zoom.toDouble()).toFloat(),
                     torch = obj.optBoolean("torch", current.torch),
                     rotation = obj.optInt("rotation", current.rotation),
-                    mirror = obj.optBoolean("mirror", current.mirror)
-                )
+                    mirror = obj.optBoolean("mirror", current.mirror),
+                    landscapeLock = obj.optBoolean("landscape_lock", current.landscapeLock)
+                ).sanitized()
                 ControlCommand.Configure(cfg)
             }
             "keyframe" -> ControlCommand.Keyframe

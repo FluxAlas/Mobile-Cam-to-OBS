@@ -66,6 +66,7 @@ typedef struct mcam_config {
 	bool   torch;
 	int    rotation;       /* 0, 90, 180, 270 */
 	bool   mirror;
+	bool   landscape_lock;
 } mcam_config_t;
 
 static inline void mcam_pack_header(const mcam_header_t *hdr, uint8_t out[MCAM_HEADER_SIZE])

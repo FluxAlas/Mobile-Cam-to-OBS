@@ -84,4 +84,23 @@ class PreviewTransformTest {
         assertEquals(0.7f, fx, 0.001f)
         assertEquals(0.8f, fy, 0.001f)
     }
+
+    @Test
+    fun landscapeLockKeepsEffectiveRotationHorizontal() {
+        // Unlocked: passes every orientation through
+        assertEquals(0, PreviewTransform.resolveEffectiveDisplayRotation(0, 90, landscapeLock = false))
+        assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(90, 90, landscapeLock = false))
+        assertEquals(180, PreviewTransform.resolveEffectiveDisplayRotation(180, 270, landscapeLock = false))
+        assertEquals(270, PreviewTransform.resolveEffectiveDisplayRotation(270, 90, landscapeLock = false))
+
+        // Locked: updates between 90 and 270, holds last landscape when tilted to 0 or 180
+        assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(90, 270, landscapeLock = true))
+        assertEquals(270, PreviewTransform.resolveEffectiveDisplayRotation(270, 90, landscapeLock = true))
+        assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(0, 90, landscapeLock = true))
+        assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(180, 90, landscapeLock = true))
+        assertEquals(270, PreviewTransform.resolveEffectiveDisplayRotation(0, 270, landscapeLock = true))
+        assertEquals(270, PreviewTransform.resolveEffectiveDisplayRotation(180, 270, landscapeLock = true))
+        // Fallback if lastLandscapeRotDeg was somehow portrait
+        assertEquals(90, PreviewTransform.resolveEffectiveDisplayRotation(0, 0, landscapeLock = true))
+    }
 }

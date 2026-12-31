@@ -144,6 +144,11 @@ static void handle_control_json(struct mcam_source *s, const char *json)
 			         "Connected: %s | %.1f fps | %d kbps | Bat %d%%",
 			         s->device_model, s->stream_fps, s->stream_bitrate_kbps,
 			         s->battery_pct);
+		} else if (s->temp_c > 0.0) {
+			snprintf(s->status_text, sizeof(s->status_text),
+			         "Connected: %s | %.1f fps | %d kbps | %.1f°C",
+			         s->device_model, s->stream_fps, s->stream_bitrate_kbps,
+			         s->temp_c);
 		} else {
 			snprintf(s->status_text, sizeof(s->status_text),
 			         "Connected: %s | %.1f fps | %d kbps",
@@ -300,6 +305,7 @@ static void *mcam_worker_thread(void *arg)
 		s->pending_autofocus = false;
 		s->device_model[0] = '\0';
 		s->battery_pct = -1;
+		s->temp_c = 0.0;
 		s->stream_fps = 0.0;
 		s->stream_bitrate_kbps = 0;
 		snprintf(s->status_text, sizeof(s->status_text), "Connected (negotiating...)");
@@ -396,17 +402,22 @@ static void *mcam_worker_thread(void *arg)
 				                                 hdr.pts_us, total_rot, need_mirror, &df);
 				if (dec_rc == 1) {
 					uint64_t ts_ns;
+					uint64_t host_now_ns = os_gettime_ns();
 					if (hdr.pts_us > 0) {
-						if (pts_origin_us == 0) {
+						if (pts_origin_us == 0 || hdr.pts_us < pts_origin_us) {
 							pts_origin_us = hdr.pts_us;
-							ns_origin = os_gettime_ns();
+							ns_origin = host_now_ns;
 						}
-						if (hdr.pts_us >= pts_origin_us)
-							ts_ns = ns_origin + (hdr.pts_us - pts_origin_us) * 1000ULL;
-						else
-							ts_ns = os_gettime_ns();
+						ts_ns = ns_origin + (hdr.pts_us - pts_origin_us) * 1000ULL;
+						/* Re-anchor if phone clock jumped > 2s relative to host monotonic clock */
+						int64_t drift_ns = (int64_t)(ts_ns - host_now_ns);
+						if (drift_ns > 2000000000LL || drift_ns < -2000000000LL) {
+							pts_origin_us = hdr.pts_us;
+							ns_origin = host_now_ns;
+							ts_ns = host_now_ns;
+						}
 					} else {
-						ts_ns = os_gettime_ns();
+						ts_ns = host_now_ns;
 					}
 					output_video_frame(s, &df, ts_ns);
 					fps_frames++;
@@ -417,11 +428,16 @@ static void *mcam_worker_thread(void *arg)
 						fps_win_start_ms = fn;
 						pthread_mutex_lock(&s->lock);
 						s->stream_fps = measured;
-						if (s->device_model[0] && s->temp_c > 0.0) {
+						if (s->device_model[0] && s->battery_pct >= 0 && s->temp_c > 0.0) {
 							snprintf(s->status_text, sizeof(s->status_text),
 							         "Live: %s | %ux%u @ %.1f fps | Bat %d%% | %.1f°C",
 							         s->device_model, df.width, df.height, measured,
 							         s->battery_pct, s->temp_c);
+						} else if (s->device_model[0] && s->temp_c > 0.0) {
+							snprintf(s->status_text, sizeof(s->status_text),
+							         "Live: %s | %ux%u @ %.1f fps | %.1f°C",
+							         s->device_model, df.width, df.height, measured,
+							         s->temp_c);
 						} else if (s->device_model[0]) {
 							snprintf(s->status_text, sizeof(s->status_text),
 							         "Live: %s | %ux%u @ %.1f fps",
@@ -560,11 +576,14 @@ static void apply_settings(struct mcam_source *s, obs_data_t *settings)
 	if (!ncfg.wb[0])
 		snprintf(ncfg.wb, sizeof(ncfg.wb), "auto");
 	ncfg.zoom = obs_data_get_double(settings, "zoom");
-	if (ncfg.zoom < 1.0)
+	if (!(ncfg.zoom >= 1.0))
 		ncfg.zoom = 1.0;
+	if (ncfg.zoom > 5.0)
+		ncfg.zoom = 5.0;
 	ncfg.torch = obs_data_get_bool(settings, "torch");
 	ncfg.rotation = (int)obs_data_get_int(settings, "rotation");
 	ncfg.mirror = obs_data_get_bool(settings, "mirror");
+	ncfg.landscape_lock = obs_data_get_bool(settings, "landscape_lock");
 
 	bool reconnect_needed = false;
 	pthread_mutex_lock(&s->lock);
@@ -661,6 +680,7 @@ static void mcam_get_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "bitrate_kbps", 4500);
 	obs_data_set_default_int(settings, "rotation", 0);
 	obs_data_set_default_bool(settings, "mirror", false);
+	obs_data_set_default_bool(settings, "landscape_lock", false);
 	obs_data_set_default_int(settings, "color_range", 0);
 
 	obs_data_set_default_string(settings, "antibanding", "50hz");
@@ -875,6 +895,7 @@ static obs_properties_t *mcam_get_properties(void *data)
 	obs_property_list_add_int(p_rot, "270°", 270);
 
 	obs_properties_add_bool(props, "mirror", obs_module_text("Mirror"));
+	obs_properties_add_bool(props, "landscape_lock", obs_module_text("LandscapeLock"));
 
 	obs_property_t *p_range = obs_properties_add_list(
 		props, "color_range", obs_module_text("ColorRange"),

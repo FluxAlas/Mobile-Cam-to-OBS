@@ -1,5 +1,6 @@
 package com.fluxalas.mobilecamtoobs
 
+import com.fluxalas.mobilecamtoobs.audio.AudioStreamer
 import com.fluxalas.mobilecamtoobs.network.PowerPolicy
 import com.fluxalas.mobilecamtoobs.protocol.StreamProtocol
 import org.junit.Assert.assertEquals
@@ -104,5 +105,26 @@ class PowerPolicyTest {
         assertEquals(PowerPolicy.ThermalTier.MODERATE, state.tier)
         assertEquals(0.70f, state.bitrateFactor, 0.001f)
         assertTrue(state.forceBlackout)
+    }
+
+    @Test
+    fun parseLandscapeLockInConfigureCommand() {
+        val json = """{"cmd":"configure","landscape_lock":true}"""
+        val cmd = StreamProtocol.parseControlCommand(json, StreamProtocol.CameraConfig())
+        assertTrue(cmd is StreamProtocol.ControlCommand.Configure)
+        assertTrue((cmd as StreamProtocol.ControlCommand.Configure).config.landscapeLock)
+    }
+
+    @Test
+    fun audioPeakLevelComputesNormalizedPcm16() {
+        assertEquals(0f, AudioStreamer.computePeakLevel(ByteArray(0), 0), 0.001f)
+        assertEquals(0f, AudioStreamer.computePeakLevel(byteArrayOf(0), 1), 0.001f)
+        val silence = ByteArray(8)
+        assertEquals(0f, AudioStreamer.computePeakLevel(silence, silence.size), 0.001f)
+        // Little-endian +32767 (0xFF, 0x7F) and -32768 (0x00, 0x80)
+        val fullPos = byteArrayOf(0xFF.toByte(), 0x7F.toByte(), 0x00, 0x00)
+        assertEquals(1.0f, AudioStreamer.computePeakLevel(fullPos, fullPos.size), 0.01f)
+        val halfNeg = byteArrayOf(0x00, 0xC0.toByte()) // -16384
+        assertEquals(0.5f, AudioStreamer.computePeakLevel(halfNeg, halfNeg.size), 0.01f)
     }
 }

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.MobileCamToOBS" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">@color/accent_steel</item>
-        <item name="colorSecondary">@color/accent_wait</item>
-        <item name="android:windowBackground">@color/bg_midnight</item>
+        <item name="colorPrimary">@color/accent_primary</item>
+        <item name="colorSecondary">@color/accent_standby</item>
+        <item name="android:windowBackground">@color/bg_canvas</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowFullscreen">true</item>
