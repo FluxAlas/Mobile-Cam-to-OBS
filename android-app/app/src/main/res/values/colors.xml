@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_midnight">#090F1B</color>
+    <color name="surface_panel">#CC121B2C</color>
+    <color name="surface_solid">#152036</color>
+    <color name="surface_stroke">#336B88B4</color>
+    <color name="accent_steel">#4D79B3</color>
+    <color name="accent_live">#2F9E66</color>
+    <color name="accent_wait">#C2AE78</color>
+    <color name="accent_stop">#C94A4A</color>
+    <color name="text_primary">#E8EEF6</color>
+    <color name="text_secondary">#9FB0C7</color>
+</resources>
