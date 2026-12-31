@@ -77,6 +77,25 @@ object StreamProtocol {
         val rotation: Int = 0,
         val mirror: Boolean = false
     ) {
+        fun sanitized(): CameraConfig {
+            return copy(
+                camera = camera.ifBlank { "back" },
+                width = width.coerceIn(160, 4096),
+                height = height.coerceIn(120, 2160),
+                fps = if (fps == 25 || fps == 30 || fps == 60) fps else 30,
+                bitrateKbps = bitrateKbps.coerceIn(500, 25000),
+                codec = codec.lowercase().ifBlank { "h264" }.let {
+                    if (it == "h264" || it == "hevc" || it == "h265" || it == "mjpeg") it else "h264"
+                },
+                audioRate = if (audioRate > 0) audioRate else 48000,
+                audioChannels = if (audioChannels == 2) 2 else 1,
+                antibanding = antibanding.lowercase().ifBlank { "50hz" },
+                ev = ev.coerceIn(-12, 12),
+                wb = wb.lowercase().ifBlank { "auto" },
+                zoom = if (zoom.isFinite()) zoom.coerceIn(1.0f, 5.0f) else 1.0f
+            )
+        }
+
         /**
          * Bitrate is intentionally excluded: live bitrate updates use
          * MediaCodec PARAMETER_KEY_VIDEO_BITRATE without restarting Camera2.

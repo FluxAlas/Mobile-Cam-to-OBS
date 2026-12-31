@@ -52,9 +52,13 @@ class CameraController(
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val threadLock = Any()
     private var bgThread: HandlerThread? = null
+    @Volatile
     private var bgHandler: Handler? = null
-    private val sessionExecutor = Executor { cmd -> bgHandler?.post(cmd) ?: cmd.run() }
+    private val sessionExecutor = Executor { cmd ->
+        bgHandler?.post(cmd)
+    }
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -132,22 +136,28 @@ class CameraController(
     }
 
     fun startThread() {
-        if (bgThread != null) return
-        bgThread = HandlerThread("mcam-camera").also {
-            it.start()
-            bgHandler = Handler(it.looper)
+        synchronized(threadLock) {
+            if (bgThread != null) return
+            bgThread = HandlerThread("mcam-camera").also {
+                it.start()
+                bgHandler = Handler(it.looper)
+            }
         }
     }
 
     fun stopThread() {
         closeCameraSync()
-        bgThread?.quitSafely()
+        val oldThread: HandlerThread?
+        synchronized(threadLock) {
+            oldThread = bgThread
+            bgThread = null
+            bgHandler = null
+        }
+        oldThread?.quitSafely()
         try {
-            bgThread?.join(1000)
+            oldThread?.join(1000)
         } catch (_: InterruptedException) {
         }
-        bgThread = null
-        bgHandler = null
     }
 
     fun setThermalLimits(newBitrateFactor: Float, newMaxFps: Int) {
@@ -405,18 +415,37 @@ class CameraController(
 
             cameraManager.openCamera(activeCameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!isRunning) {
+                        try {
+                            camera.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
                     cameraDevice = camera
                     recreateSession()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
+                    try {
+                        closeCameraInternal()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        camera.close()
+                    } catch (_: Exception) {
+                    }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
+                    try {
+                        closeCameraInternal()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        camera.close()
+                    } catch (_: Exception) {
+                    }
                     onError("Camera error code $error")
                 }
             }, bgHandler)
@@ -491,84 +520,88 @@ class CameraController(
         val chars = activeCharacteristics ?: return
         closeSessionAndEncoders()
 
-        val cfg = currentConfig
-        val useMjpeg = cfg.codec.equals("mjpeg", ignoreCase = true)
-        val streamSize = pickClosestSize(chars, cfg.width, cfg.height, useMjpeg, forPreview = false)
-        actualSize = streamSize
+        try {
+            val cfg = currentConfig
+            val useMjpeg = cfg.codec.equals("mjpeg", ignoreCase = true)
+            val streamSize = pickClosestSize(chars, cfg.width, cfg.height, useMjpeg, forPreview = false)
+            actualSize = streamSize
 
-        // Independent lower-resolution preview surface cuts ISP scaler & GPU cost significantly
-        val maxPrevW = if (isStreaming) 960 else 1280
-        val maxPrevH = if (isStreaming) 540 else 720
-        val pSize = pickClosestSize(
-            chars,
-            minOf(streamSize.width, maxPrevW),
-            minOf(streamSize.height, maxPrevH),
-            isMjpeg = false,
-            forPreview = true
-        )
-        previewSize = pSize
-        onCameraMetricsChanged(pSize, streamSize, sensorOrientation, isFrontCamera)
+            // Independent lower-resolution preview surface cuts ISP scaler & GPU cost significantly
+            val maxPrevW = if (isStreaming) 960 else 1280
+            val maxPrevH = if (isStreaming) 540 else 720
+            val pSize = pickClosestSize(
+                chars,
+                minOf(streamSize.width, maxPrevW),
+                minOf(streamSize.height, maxPrevH),
+                isMjpeg = false,
+                forPreview = true
+            )
+            previewSize = pSize
+            onCameraMetricsChanged(pSize, streamSize, sensorOrientation, isFrontCamera)
 
-        val surfaces = mutableListOf<Surface>()
-        val targetSurfaces = mutableListOf<Surface>()
+            val surfaces = mutableListOf<Surface>()
+            val targetSurfaces = mutableListOf<Surface>()
 
-        previewTexture?.let { st ->
-            st.setDefaultBufferSize(pSize.width, pSize.height)
-            val ps = Surface(st)
-            previewSurface = ps
-            surfaces.add(ps)
-            targetSurfaces.add(ps)
-        }
-
-        if (isStreaming) {
-            if (useMjpeg) {
-                val reader = ImageReader.newInstance(streamSize.width, streamSize.height, ImageFormat.JPEG, 3)
-                reader.setOnImageAvailableListener({ r ->
-                    val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    try {
-                        val buf = img.planes[0].buffer
-                        val jpeg = ByteArray(buf.remaining())
-                        buf.get(jpeg)
-                        val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000L
-                        onEncodedFrame(
-                            StreamProtocol.PKT_VIDEO_MJPEG,
-                            StreamProtocol.FLAG_KEYFRAME or currentRotFlags(),
-                            ptsUs,
-                            jpeg
-                        )
-                    } finally {
-                        img.close()
-                    }
-                }, bgHandler)
-                mjpegReader = reader
-                surfaces.add(reader.surface)
-                targetSurfaces.add(reader.surface)
-            } else {
-                val enc = VideoEncoder(
-                    width = streamSize.width,
-                    height = streamSize.height,
-                    fps = effectiveFps(cfg),
-                    bitrateKbps = effectiveBitrateKbps(cfg),
-                    codecName = cfg.codec,
-                    onFrame = { pktType, flags, ptsUs, data ->
-                        onEncodedFrame(pktType, flags or currentRotFlags(), ptsUs, data)
-                    }
-                )
-                if (enc.start()) {
-                    videoEncoder = enc
-                    enc.inputSurface?.let { es ->
-                        surfaces.add(es)
-                        targetSurfaces.add(es)
-                    }
+            previewTexture?.let { st ->
+                if (!st.isReleased) {
+                    st.setDefaultBufferSize(pSize.width, pSize.height)
+                    val ps = Surface(st)
+                    previewSurface = ps
+                    surfaces.add(ps)
+                    targetSurfaces.add(ps)
                 } else {
-                    onError("Hardware encoder failed for ${cfg.codec} ${streamSize.width}x${streamSize.height}")
+                    previewTexture = null
                 }
             }
-        }
 
-        if (surfaces.isEmpty()) return
+            if (isStreaming) {
+                if (useMjpeg) {
+                    val reader = ImageReader.newInstance(streamSize.width, streamSize.height, ImageFormat.JPEG, 3)
+                    reader.setOnImageAvailableListener({ r ->
+                        val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        try {
+                            val buf = img.planes[0].buffer
+                            val jpeg = ByteArray(buf.remaining())
+                            buf.get(jpeg)
+                            val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                            onEncodedFrame(
+                                StreamProtocol.PKT_VIDEO_MJPEG,
+                                StreamProtocol.FLAG_KEYFRAME or currentRotFlags(),
+                                ptsUs,
+                                jpeg
+                            )
+                        } finally {
+                            img.close()
+                        }
+                    }, bgHandler)
+                    mjpegReader = reader
+                    surfaces.add(reader.surface)
+                    targetSurfaces.add(reader.surface)
+                } else {
+                    val enc = VideoEncoder(
+                        width = streamSize.width,
+                        height = streamSize.height,
+                        fps = effectiveFps(cfg),
+                        bitrateKbps = effectiveBitrateKbps(cfg),
+                        codecName = cfg.codec,
+                        onFrame = { pktType, flags, ptsUs, data ->
+                            onEncodedFrame(pktType, flags or currentRotFlags(), ptsUs, data)
+                        }
+                    )
+                    if (enc.start()) {
+                        videoEncoder = enc
+                        enc.inputSurface?.let { es ->
+                            surfaces.add(es)
+                            targetSurfaces.add(es)
+                        }
+                    } else {
+                        onError("Hardware encoder failed for ${cfg.codec} ${streamSize.width}x${streamSize.height}")
+                    }
+                }
+            }
 
-        try {
+            if (surfaces.isEmpty()) return
+
             val template = if (isStreaming) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             val builder = dev.createCaptureRequest(template)
             targetSurfaces.forEach { builder.addTarget(it) }
@@ -576,7 +609,13 @@ class CameraController(
 
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (cameraDevice == null) return
+                    if (!isRunning || cameraDevice == null) {
+                        try {
+                            session.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
                     captureSession = session
                     applyLiveControls()
                 }
@@ -601,6 +640,7 @@ class CameraController(
             }
         } catch (e: Exception) {
             Log.e(TAG, "recreateSession failed: ${e.message}", e)
+            closeSessionAndEncoders()
             onError("Session error: ${e.message}")
         }
     }
@@ -617,9 +657,9 @@ class CameraController(
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
             }
 
-            // Disable heavy EIS/TNR/Edge Enhancement for stationary lecture cameras
+            // Disable heavy EIS/TNR/Edge Enhancement only when advertised by HAL
             val availStab = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-            if (availStab == null || availStab.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+            if (availStab != null && availStab.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
                 builder.set(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
@@ -642,23 +682,29 @@ class CameraController(
                 else -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
             }
             val availAb = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
-            if (availAb == null || availAb.contains(abMode)) {
+            if (availAb != null && availAb.contains(abMode)) {
                 builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, abMode)
             }
 
             // AE Lock & Exposure Compensation (EV)
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, cfg.aeLock)
+            if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, cfg.aeLock)
+            }
             val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             if (evRange != null) {
                 val clampedEv = cfg.ev.coerceIn(evRange.lower, evRange.upper)
                 builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
             }
 
-            // AF Lock vs Continuous Video AF
-            if (cfg.afLock) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            // AF Lock vs Continuous Video AF (only if supported by HAL)
+            val afMode = if (cfg.afLock) {
+                CaptureRequest.CONTROL_AF_MODE_OFF
             } else {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            }
+            val availAf = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            if (availAf != null && availAf.contains(afMode)) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             }
 
             // White Balance
@@ -671,7 +717,7 @@ class CameraController(
                 else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
             }
             val availAwb = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
-            if (availAwb == null || availAwb.contains(awbMode)) {
+            if (availAwb != null && availAwb.contains(awbMode)) {
                 builder.set(CaptureRequest.CONTROL_AWB_MODE, awbMode)
             }
 

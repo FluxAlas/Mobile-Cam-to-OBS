@@ -18,6 +18,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import android.util.Size
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -102,16 +103,22 @@ class CameraForegroundService : Service() {
 
     private var thermalListener: Any? = null
     private var batteryReceiverRegistered = false
+    @Volatile
+    private var isDestroyed = false
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent == null) return
-            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-            cachedBatteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-            val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-            cachedTempC = tempTenths / 10.0
-            evaluateThermalPolicy()
+            if (intent == null || isDestroyed) return
+            try {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                cachedBatteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+                val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+                cachedTempC = tempTenths / 10.0
+                evaluateThermalPolicy()
+            } catch (e: Exception) {
+                Log.w("MCamService", "Battery update error: ${e.message}")
+            }
         }
     }
 
@@ -123,9 +130,11 @@ class CameraForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isDestroyed = false
         createNotificationChannel()
-        registerBatteryAndThermal()
 
+        // Initialize cameraController BEFORE registering battery/thermal callbacks,
+        // because sticky ACTION_BATTERY_CHANGED fires synchronously on registration.
         cameraController = CameraController(
             context = this,
             onEncodedFrame = { type, flags, ptsUs, data ->
@@ -140,6 +149,7 @@ class CameraForegroundService : Service() {
             }
         )
         cameraController.startThread()
+        registerBatteryAndThermal()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -148,28 +158,50 @@ class CameraForegroundService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopServer()
             stopSelf()
-            return START_NOT_STICKY
         }
-        return if (isServerRunning) START_STICKY else START_NOT_STICKY
+        // Always return START_NOT_STICKY so Android 14/15 never restarts a camera FGS from background
+        return START_NOT_STICKY
     }
 
     private fun registerBatteryAndThermal() {
-        if (!batteryReceiverRegistered) {
-            val sticky = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            batteryReceiverRegistered = true
-            sticky?.let { batteryReceiver.onReceive(this, it) }
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 androidThermalStatus = pm.currentThermalStatus
+            } catch (e: Exception) {
+                Log.w("MCamService", "Failed reading initial thermal status: ${e.message}")
+            }
+        }
+        if (!batteryReceiverRegistered) {
+            try {
+                val sticky = ContextCompat.registerReceiver(
+                    this,
+                    batteryReceiver,
+                    IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                batteryReceiverRegistered = true
+                sticky?.let { batteryReceiver.onReceive(this, it) }
+            } catch (e: Exception) {
+                Log.w("MCamService", "Battery receiver registration failed: ${e.message}")
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 val listener = PowerManager.OnThermalStatusChangedListener { status ->
-                    androidThermalStatus = status
-                    evaluateThermalPolicy()
+                    if (isDestroyed) return@OnThermalStatusChangedListener
+                    try {
+                        androidThermalStatus = status
+                        evaluateThermalPolicy()
+                    } catch (e: Exception) {
+                        Log.w("MCamService", "Thermal callback error: ${e.message}")
+                    }
                 }
-                pm.addThermalStatusListener(listener)
+                pm.addThermalStatusListener(ContextCompat.getMainExecutor(this), listener)
                 thermalListener = listener
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w("MCamService", "Thermal listener registration failed: ${e.message}")
             }
         }
     }
@@ -195,6 +227,7 @@ class CameraForegroundService : Service() {
     }
 
     private fun evaluateThermalPolicy() {
+        if (isDestroyed || !::cameraController.isInitialized) return
         val decision = PowerPolicy.computeThermalState(cachedTempC, androidThermalStatus, thermalTier)
         val changed = decision.tier != thermalTier
         thermalTier = decision.tier
@@ -215,19 +248,27 @@ class CameraForegroundService : Service() {
         lastError = null
         isServerRunning = true
 
-        val notif = buildNotification("Waiting for OBS Studio on port $port...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
-                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        try {
+            val notif = buildNotification("Waiting for OBS Studio on port $port...")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
+                    fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                startForeground(NOTIF_ID, notif, fgsType)
+            } else {
+                startForeground(NOTIF_ID, notif)
             }
-            startForeground(NOTIF_ID, notif, fgsType)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        } catch (e: Exception) {
+            Log.e("MCamService", "startForeground failed: ${e.message}", e)
+            isServerRunning = false
+            lastError = "Unable to start foreground service: ${e.message}"
+            emitStatus()
+            return
         }
 
         // Keep config ready, but DO NOT start encoder/audio until OBS actually connects
@@ -434,9 +475,12 @@ class CameraForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isDestroyed = true
         stopServer()
         unregisterBatteryAndThermal()
-        cameraController.stopThread()
+        if (::cameraController.isInitialized) {
+            cameraController.stopThread()
+        }
         super.onDestroy()
     }
 }

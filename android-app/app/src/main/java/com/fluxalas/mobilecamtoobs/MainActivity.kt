@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -14,7 +15,9 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Size
 import android.view.Display
 import android.view.GestureDetector
@@ -57,11 +60,15 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
     private var service: CameraForegroundService? = null
     private var bound = false
+    @Volatile
     private var config = StreamProtocol.CameraConfig()
     private var listenPort = StreamProtocol.DEFAULT_PORT
     private var keepScreenOn = false
+    @Volatile
     private var isBlackout = false
+    @Volatile
     private var isClientConnected = false
+    @Volatile
     private var cachedLocalIp: String? = null
     private var savedBrightness = -1f
 
@@ -104,7 +111,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
             if (!isBlackout && previewView.isAvailable) {
                 svc.cameraController.attachPreview(previewView.surfaceTexture)
             }
-            if (!isBlackout && hasCameraPermission()) {
+            if (!isBlackout && hasCameraPermission() && previewView.isAvailable && !svc.isServerRunning) {
                 svc.cameraController.startCamera(config, streaming = false)
             }
             configurePreviewTransform()
@@ -124,7 +131,11 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         setContentView(R.layout.activity_main)
         loadPrefs()
         updateKeepScreenOn()
-        cachedLocalIp = LanDiscovery.getLocalIpv4()
+        Thread {
+            val ip = LanDiscovery.getLocalIpv4()
+            cachedLocalIp = ip
+            runOnUiThread { updateEndpointLabel() }
+        }.start()
 
         previewView = findViewById(R.id.previewView)
         focusRing = findViewById(R.id.focusRing)
@@ -252,7 +263,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
 
     override fun onStart() {
         super.onStart()
-        displayManager.registerDisplayListener(displayListener, null)
+        displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
         onDisplayRotationChanged()
         if (!isBlackout && previewView.isAvailable) {
             service?.cameraController?.attachPreview(previewView.surfaceTexture)
@@ -287,11 +298,19 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun currentDisplayRotationDeg(): Int {
-        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.rotation ?: Surface.ROTATION_0
-        } else {
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.rotation
+        val rot = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.rotation
+            } ?: displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        } catch (_: Exception) {
+            try {
+                displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            } catch (_: Exception) {
+                Surface.ROTATION_0
+            }
         }
         return when (rot) {
             Surface.ROTATION_90 -> 90
@@ -308,6 +327,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     }
 
     private fun configurePreviewTransform() {
+        if (!previewView.isAvailable) return
         val vw = previewView.width.toFloat()
         val vh = previewView.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
@@ -404,7 +424,7 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
     private fun refreshQuickButtons() {
         val running = service?.isServerRunning == true
         btnToggleServer.text = getString(if (running) R.string.stop_server else R.string.start_server)
-        btnToggleServer.setBackgroundColor(
+        btnToggleServer.backgroundTintList = ColorStateList.valueOf(
             ContextCompat.getColor(this, if (running) R.color.accent_stop else R.color.accent_steel)
         )
         btnTorch.setTextColor(
@@ -597,22 +617,34 @@ class MainActivity : AppCompatActivity(), CameraForegroundService.StatusListener
         dialog.show()
     }
 
+    private fun safeInt(key: String, def: Int): Int =
+        try { prefs.getInt(key, def) } catch (_: ClassCastException) { def }
+
+    private fun safeBool(key: String, def: Boolean): Boolean =
+        try { prefs.getBoolean(key, def) } catch (_: ClassCastException) { def }
+
+    private fun safeFloat(key: String, def: Float): Float =
+        try { prefs.getFloat(key, def) } catch (_: ClassCastException) { def }
+
+    private fun safeString(key: String, def: String): String =
+        try { prefs.getString(key, def) ?: def } catch (_: ClassCastException) { def }
+
     private fun loadPrefs() {
-        listenPort = prefs.getInt("port", StreamProtocol.DEFAULT_PORT)
-        keepScreenOn = prefs.getBoolean("keep_awake", false)
+        listenPort = safeInt("port", StreamProtocol.DEFAULT_PORT).coerceIn(1024, 65535)
+        keepScreenOn = safeBool("keep_awake", false)
         config = StreamProtocol.CameraConfig(
-            camera = prefs.getString("camera", "back") ?: "back",
-            width = prefs.getInt("width", 1920),
-            height = prefs.getInt("height", 1080),
-            fps = prefs.getInt("fps", 30),
-            bitrateKbps = prefs.getInt("bitrate_kbps", 4500),
-            codec = prefs.getString("codec", "h264") ?: "h264",
-            antibanding = prefs.getString("antibanding", "50hz") ?: "50hz",
-            wb = prefs.getString("wb", "auto") ?: "auto",
-            ev = prefs.getInt("ev", 0),
-            zoom = prefs.getFloat("zoom", 1.0f),
-            audio = prefs.getBoolean("audio", false)
-        )
+            camera = safeString("camera", "back"),
+            width = safeInt("width", 1920),
+            height = safeInt("height", 1080),
+            fps = safeInt("fps", 30),
+            bitrateKbps = safeInt("bitrate_kbps", 4500),
+            codec = safeString("codec", "h264"),
+            antibanding = safeString("antibanding", "50hz"),
+            wb = safeString("wb", "auto"),
+            ev = safeInt("ev", 0),
+            zoom = safeFloat("zoom", 1.0f),
+            audio = safeBool("audio", false)
+        ).sanitized()
     }
 
     private fun savePrefs() {

@@ -70,4 +70,39 @@ class PowerPolicyTest {
         assertEquals(3 shl 3, StreamProtocol.encodeRotationFlags(270))
         assertEquals(0, StreamProtocol.encodeRotationFlags(360))
     }
+
+    @Test
+    fun sanitizedConfigClampsInvalidPersistedValues() {
+        val dirty = StreamProtocol.CameraConfig(
+            camera = "",
+            width = 0,
+            height = -1,
+            fps = 99,
+            bitrateKbps = 0,
+            codec = "",
+            ev = 99,
+            zoom = 0f
+        )
+        val clean = dirty.sanitized()
+        assertEquals("back", clean.camera)
+        assertTrue(clean.width >= 160)
+        assertTrue(clean.height >= 120)
+        assertEquals(30, clean.fps)
+        assertTrue(clean.bitrateKbps in 500..25000)
+        assertEquals("h264", clean.codec)
+        assertEquals(12, clean.ev)
+        assertEquals(1.0f, clean.zoom, 0.001f)
+    }
+
+    @Test
+    fun coldLaunchWarmBatteryTransitionsToModerate() {
+        val state = PowerPolicy.computeThermalState(
+            tempC = 41.0,
+            androidThermalStatus = 0,
+            currentTier = PowerPolicy.ThermalTier.NONE
+        )
+        assertEquals(PowerPolicy.ThermalTier.MODERATE, state.tier)
+        assertEquals(0.70f, state.bitrateFactor, 0.001f)
+        assertTrue(state.forceBlackout)
+    }
 }

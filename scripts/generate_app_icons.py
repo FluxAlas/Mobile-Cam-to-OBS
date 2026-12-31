@@ -62,9 +62,20 @@ def main():
     # Adaptive icon XMLs
     anydpi = os.path.join(RES_DIR, "mipmap-anydpi-v26")
     os.makedirs(anydpi, exist_ok=True)
+    bg_xml_path = os.path.join(RES_DIR, "drawable", "ic_launcher_background.xml")
+    os.makedirs(os.path.dirname(bg_xml_path), exist_ok=True)
+    with open(bg_xml_path, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<shape xmlns:android="http://schemas.android.com/apk/res/android"\n'
+            '    android:shape="rectangle">\n'
+            '    <solid android:color="@color/bg_midnight" />\n'
+            '</shape>\n'
+        )
+
     adaptive_xml = """<?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/bg_midnight" />
+    <background android:drawable="@drawable/ic_launcher_background" />
     <foreground android:drawable="@mipmap/ic_launcher_foreground" />
 </adaptive-icon>
 """
